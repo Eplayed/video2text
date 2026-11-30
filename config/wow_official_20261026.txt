@@ -1,0 +1,72 @@
+# 暴雪官方开发说明·一手快照（WoW Forever Beta Development Notes）
+
+抓取时间：2026-11-02（本文件是**只读快照**，用来给 config/wow_claims.json 的每条登记做原句对照；
+登记表里任何一条 quote 必须能在下面这段原文里逐字找到，找不到就是登记没做完。）
+
+来源帖：https://us.forums.blizzard.com/en/wow/t/wow-forever-beta-development-notes-%E2%80%93-updated-october-26/2360696
+取的是该主题下第 7 帖（2026-10-26 更新，Racial Abilities and Traits 全段）与第 8 帖（2026-10-27 补充与澄清）。
+主题首帖发布于 2026-09-24，其中 9-24 / 10-01 / 10-08 / 10-16 各版**不是**本轮口径，不要拿来当最新依据。
+
+===== 第 7 帖 · 2026-10-26 =====
+As we approach the launch of WoW Forever, we’ve been reflecting on feedback we’ve heard on racial abilities and passive traits: Some players have expressed that some of the new racial traits feel too generic, while others have raised concerns that some are objectively stronger than others.
+In taking a final pass on these, we’ve prioritized racial identity, which means that some races will naturally be slightly more effective than others at certain combat roles. In some places where we had replaced role- or class-focused racials with generic ones, we’re rolling those changes back. One exception to this is the weapon specialization racials, like humans’ Sword Specialization or orcs’ Axe Specialization. While those have a strong fantasy component to them, it is not healthy in the long run for future raid and dungeon loot tables to be evaluated through the lens of “required” weapon types.
+At the same time, we’re doing a tuning pass on some of the remaining passive bonuses to help ensure that they aren’t skewing outcomes in a way that limits player preferences.
+Racial Abilities and Traits
+
+Human
+
+Ruthless now increases critical chance by 1% (was 2%).
+Human Spirit now increases Spirit by 10% (was 5%).
+
+Dwarf
+
+Earth Fury (2% increased critical strike damage and healing) removed.
+Added: Artisan’s Precision - Increases hit chance with spells and attacks by 1%.
+
+Tauren
+
+Plainsrunning now grants 2% movement speed per stack (was 1%), for a total max increase of 60% (was 30%).
+Plainsrunning no longer increases mounted movement speed.
+Endurance no longer provides any modifiers beyond 5% increased Health (no hit chance or critical damage modifiers).
+
+Orc
+
+Savage removed (1% increased critical strike chance).
+Command re-added, increasing Warlock and Hunter pet damage by 5%.
+Blood Fury’s cooldown reduced to 2 minutes (was 3 minutes).
+
+Troll
+
+Berserking duration increased to 15 seconds (was 10 seconds).
+
+Undead
+
+Touch of the Grave internal cooldown reduced to 15 seconds (was 25 seconds).
+
+Skyborne
+
+Wind-Blessed Haste bonus reduced to 2% (was 3%).
+Read Leyline now increases Mana and Health regeneration by 50% (was 100%), with a 15-second duration. This ability cannot be used while Innervate is active, and will be replaced by Innervate as a more powerful effect.
+Using Read Leyline at a Ley Line now also grants “Attuned” for 1 hour. While Attuned, the benefit of Read Leyline is increased to 100% regeneration increase. Attuned persists through death, and is removed upon entering a raid.
+Skysight is now a 15% increased movement speed (was 10%), with a 15-second duration.
+Using Skysight at an elemental convergence now also grants “Charged” for 1 hour. While Charged, the benefit of Skysight is a 30% movement speed increase. Charged persists through death, and is removed upon entering a raid.
+
+===== 第 8 帖 · 2026-10-27 =====
+We’ve updated the previous post in this thread with some additions that were intended to be listed.
+Additional updates to Racial Abilities and Talents include:
+Orc
+
+Blood Fury’s cooldown reduced to 2 minutes (was 3 minutes).
+
+Troll
+
+Berserking duration increased to 15 seconds (was 10 seconds).
+
+Undead
+
+Touch of the Grave internal cooldown reduced to 15 seconds (was 25 seconds).
+
+We’d also like to clarify that for Skyborne:
+
+Charged persists through death, and is removed upon entering a raid.
+Attuned persists through death, and is removed upon entering a raid.
