@@ -315,3 +315,109 @@ def source_overview(tasks):
         sources.append({"label": labels.get(platform, platform), "at": at,
                         "status": status, "note": note, "members": members})
     return sources
+
+
+# ─── 2026-11-29 排产分工：70% A类（热点/职业强度/团本新机制）+ 30% B类（单副本长尾词条）───
+_A_TIER_RE = re.compile(
+    r"蓝贴|热修|更新|加强|削弱|改动|团本|12月|12\.10|海加尔|奥妮克希亚|深穴|黑龙|门任务|"
+    r"直升|超模|伤害|排行|梯度|T0|T1|9职业|九职业|全职业|各职业|套装|制造业|人口普查|"
+    r"60级|团前|BiS|种族天赋|战场|物价|节奏|大改|魔改|重做|机制|曝光|全新|史诗级|新形态|极品|必带|最强|第一|领先",
+    re.I,
+)
+_B_TIER_RE = re.compile(
+    r"无限冒险笔记|副本任务与专属掉落|领主大厅|洛丹伦废墟|挖掘场|沉没之城|达拉然|克罗多克|"
+    r"死亡矿井|哀嚎洞穴|影牙城堡|怒焰裂谷|血色修道院|玛拉顿|祖尔法拉克|诺莫瑞根|剃刀|"
+    r"监狱|黑暗深渊|奥达曼|沉没的神庙|单刷|隐藏任务|宏命令|插件|接取坐标|路线",
+    re.I,
+)
+
+
+def classify_topic_tier(title, *, form="", reason="", slot_key=""):
+    """基于 2026-11-29 公众号+头条号周度实测数据划分 A/B 类排产等级。"""
+    t = str(title or "")
+    sk = str(slot_key or "")
+    if sk.startswith("grimoire-"):
+        tier = "B"
+    elif _A_TIER_RE.search(t):
+        tier = "A"
+    elif _B_TIER_RE.search(t):
+        tier = "B"
+    elif form == "mix":
+        tier = "A"
+    else:
+        tier = "A" if any(k in str(reason or "") for k in ("热点", "团本", "版本", "蓝贴")) else "B"
+
+    if tier == "A":
+        return {
+            "tier": "A",
+            "tier_label": "A类 · 热点/职业强度（70%主力）",
+            "publish_advice": "公众号可开群发通知（每日限1篇）+ 同步发头条号「微头条」",
+            "notify_recommended": True,
+            "toutiao_recommended": True,
+        }
+    return {
+        "tier": "B",
+        "tier_label": "B类 · 副本/长尾词条（30%蓄水）",
+        "publish_advice": "公众号建议关闭群发通知（静默吃搜一搜长尾），不发头条号",
+        "notify_recommended": False,
+        "toutiao_recommended": False,
+    }
+
+
+def enrich_topic_tier(topic):
+    """给单条今日选题注入 A/B 分级、发布建议与 ≤20 字小绿书短标题。"""
+    if not isinstance(topic, dict):
+        return topic
+    meta = classify_topic_tier(
+        topic.get("title") or "",
+        form=topic.get("form") or "",
+        reason=topic.get("reason") or "",
+        slot_key=topic.get("slot_key") or "",
+    )
+    topic.update(meta)
+    try:
+        from . import wechat_mp_publisher
+        topic["short_title"] = wechat_mp_publisher.make_short_title(topic.get("title") or "", 20)
+    except Exception:
+        topic["short_title"] = str(topic.get("title") or "")[:20]
+    return topic
+
+
+def allocate_ab_topics(topics, total=5, a_ratio=0.7):
+    """按目标 70% A类 / 30% B类从候选池中配额选取今日选题，A类排前、B类排后。"""
+    pool = [enrich_topic_tier(t) for t in (topics or [])]
+    a_pool = [t for t in pool if t.get("tier") == "A"]
+    b_pool = [t for t in pool if t.get("tier") != "A"]
+
+    target_total = max(1, int(total or 5))
+    target_a = max(1, min(target_total, int(round(target_total * float(a_ratio)))))
+    target_b = max(0, target_total - target_a)
+
+    picked_a = a_pool[:target_a]
+    picked_b = b_pool[:target_b]
+    # 某类候选不足时用另一类补齐配额
+    rem_a = a_pool[len(picked_a):]
+    rem_b = b_pool[len(picked_b):]
+    while len(picked_a) + len(picked_b) < target_total and (rem_a or rem_b):
+        if rem_a:
+            picked_a.append(rem_a.pop(0))
+        elif rem_b:
+            picked_b.append(rem_b.pop(0))
+
+    selected = picked_a + picked_b
+    n_total = len(selected)
+    n_a = len(picked_a)
+    n_b = len(picked_b)
+    summary = {
+        "target_a_pct": int(round(a_ratio * 100)),
+        "target_b_pct": 100 - int(round(a_ratio * 100)),
+        "actual_a": n_a,
+        "actual_b": n_b,
+        "actual_a_pct": int(round(100.0 * n_a / n_total)) if n_total else 0,
+        "actual_b_pct": int(round(100.0 * n_b / n_total)) if n_total else 0,
+        "pool_a": len(a_pool),
+        "pool_b": len(b_pool),
+        "total": n_total,
+        "daily_notify_cap": 1,
+    }
+    return selected, summary

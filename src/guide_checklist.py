@@ -331,6 +331,7 @@ def compiled(sheet, mother, style="guide_ink"):
         groups = dict(sorted(groups.items(), key=lambda entry: (
             ("总览", "S级", "A级", "B级", "C级").index(entry[0])
             if entry[0] in ("总览", "S级", "A级", "B级", "C级") else 10, entry[0])))
+    line_refs = {}
     for group, entries in groups.items():
         blocks = []
         capacity = ai_poster.CARD_MAX
@@ -354,7 +355,9 @@ def compiled(sheet, mother, style="guide_ink"):
                 raise ChecklistError("「%s」%s" % (cards[0]["t"], bad[0]))
             for card in cards:
                 body = re.sub(r"[。！？；;\n]+", "，", card["d"].rstrip("。！？；;"))
-                blocks.append("%s｜%s。" % (card["t"], body))
+                line = "%s｜%s。" % (card["t"], body)
+                blocks.append(line)
+                line_refs[line] = list(dict.fromkeys(str(x) for x in (card.get("point_ids") or []) if x))
         paragraphs.append(group + "\n" + "\n".join(blocks))
     if len(pages) > ai_poster.PAGE_MAX:
         raise ChecklistError("本次确认内容需要 %d 页，请拆为两篇（单篇最多 %d 页）" %
@@ -368,6 +371,8 @@ def compiled(sheet, mother, style="guide_ink"):
     tier_refs = {group: ref for group, ref in _tier_refs(mother["points"]).items() if group in groups}
     if ranked and tier_refs:
         plan["checklist_tier_refs"] = tier_refs
+    if line_refs:
+        plan["checklist_line_refs"] = line_refs
     return plan, publish, scope(mother, included_points, set(tier_refs.values()) if ranked else set())
 
 
@@ -394,16 +399,25 @@ def recommendations(sheet, mother):
 
 
 def with_cover(plan):
-    """文案校验后添加封面。封面只复用已经校验的标题与已有配图。"""
+    """文案校验后添加封面。支持显式指定封面帧（cover_photo），未指定时复用正文实图。"""
     pages = plan["pages"]
     chosen = next(((i, page["photos"][0]) for i, page in enumerate(pages, 1)
                    if page.get("photos") and not page["photos"][0].get("scene_only")), None)
     cover = {"title": plan["title"], "style_key": plan["style_key"], "layout_key": "guide",
              "kicker": KINDS[plan["checklist_kind"]], "role": "封面", "checklist_cover": True,
              "cards": []}
+    if plan.get("checklist_reading"):
+        cover["checklist_reading"] = True
     if plan.get("checklist_kind") == "ranking":
         cover.update(footer="第三方模拟整理 · 仅供参考", visual_mode="text")
-    if chosen:
+    if plan.get("cover_visual") == "text":
+        cover["visual_mode"] = "text"
+    elif plan.get("cover_visual") == "asset":
+        cover["visual_mode"] = "asset"
+    elif plan.get("cover_photo"):
+        cover["visual_mode"] = "frame"
+        cover["photos"] = [dict(plan["cover_photo"])]
+    elif chosen:
         cover["visual_mode"] = "frame"
         cover["cover_source_page"] = chosen[0]
         cover["photos"] = [dict(chosen[1])]

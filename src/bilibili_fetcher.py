@@ -604,11 +604,62 @@ def sync_bilibili_collection(url_or_bvid: str, known_bvids=None, limit: int = 30
 AUDIO_TIMEOUT = 300          # 秒；一条 7 分钟的片子取音频，正常几十秒
 
 
-def download_audio(bvid: str, workdir: str, cookie: str = "") -> tuple:
+def _ffmpeg_location() -> str:
+    """保证非交互 shell / SSH / launchd 启动时 yt-dlp 也能找到 ffmpeg 合流 DASH 音视频。"""
+    import shutil
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    for cand in ("/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg", "/opt/local/bin/ffmpeg"):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _ffmpeg_run(args: list, timeout: int = 600) -> str:
+    """跑一次 ffmpeg，成功返回空串，失败返回一句原因。"""
+    ff = _ffmpeg_location()
+    if not ff:
+        return "本机没有 ffmpeg"
+    try:
+        p = subprocess.run([ff] + args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "ffmpeg 超时（%ds）" % timeout
+    except Exception as e:
+        return "ffmpeg 调用异常: %s" % str(e)[:120]
+    if p.returncode != 0:
+        tail = [ln for ln in (p.stderr or "").strip().splitlines() if ln]
+        return tail[-1][:160] if tail else "ffmpeg 退出码 %d" % p.returncode
+    return ""
+
+
+def _cut_audio(src: str, dst: str, start: float = 0.0, seconds: int = 0) -> str:
+    """截一段音频（16k 单声道 PCM）。`start` 是绝对秒，`seconds` 为 0 表示截到结尾。
+
+    用于两件事：长录像只取前 N 分钟；重启续转时从上次的分句时间点往后切。
+    `-ss` 放在 `-i` 前面是快速 seek，PCM wav 上是样本级精确的。
+    """
+    args = ["-y", "-v", "error"]
+    if start and start > 0:
+        args += ["-ss", "%.3f" % float(start)]
+    args += ["-i", src]
+    if seconds and int(seconds) > 0:
+        args += ["-t", str(int(seconds))]
+    args += ["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", dst]
+    return _ffmpeg_run(args)
+
+
+def download_audio(bvid: str, workdir: str, cookie: str = "",
+                   max_seconds: int = 0) -> tuple:
     """yt-dlp 只下音频并转 wav，返回 (音频路径, 错误)。
 
     为什么不下整片：这个合集实测 122.7 小时，整片哪怕最低画质也要几十 GB，而转写只要声音。
     `-x --audio-format wav` 直接给出 16bit PCM，省掉 main.asr_transcribe 里那道抽音频。
+
+    `max_seconds` 非 0 时只取前 N 秒（长录像 45 分钟那一刀）：优先让 yt-dlp
+    `--download-sections` 只下一段；老版本/不支持分段时退回整段下载再用 ffmpeg 截。
+    落盘名带 `asr<cap>`，同一 BV 号换刀长不会误用上一次的音频。
+    文件保留在 workdir 里供重启续转复用，成功后由调用方 `_cleanup_asr_files` 清掉。
     """
     exe = ytdlp_cmd()
     if not exe:
@@ -617,69 +668,201 @@ def download_audio(bvid: str, workdir: str, cookie: str = "") -> tuple:
     if not one:
         return "", "链接里认不出稿件编号"
     os.makedirs(workdir, exist_ok=True)
+    cap = max(0, int(max_seconds or 0))
+    final = os.path.join(workdir, "%s.asr%s.wav" % (one, cap or "full"))
+    if os.path.isfile(final) and os.path.getsize(final) > 4096:
+        return final, ""          # 重启/重试时复用上一轮已下好的音频
     ck_path = _write_cookie_file(cookie) if cookie else ""
-    cmd = exe + ["--no-warnings", "--quiet", "-f", "bestaudio/best", "-x",
-                 "--audio-format", "wav", "--audio-quality", "1", "--no-playlist",
-                 # 直接落成 16k 单声道：whisper 本来就要这个规格。不指定的话 yt-dlp 按源
-                 # 44.1k 立体声出 wav，一条 4 小时的直播录像就是 2.6GB 临时文件（实测这个合集
-                 # 里最长的一条 15018 秒），16k 单声道把它压到 ~460MB
-                 "--postprocessor-args", "FFmpegCmd:-ar 16000 -ac 1",
-                 "-o", os.path.join(workdir, "%(id)s.%(ext)s")]
-    if ck_path:
-        cmd += ["--cookies", ck_path]
-    cmd.append(VIDEO_URL % one)
-    proc = None
+    src_glob = "%s.src." % one
+
+    def _run(with_section: bool):
+        cmd = exe + ["--no-warnings", "--quiet", "-f", "bestaudio/best", "-x",
+                     "--audio-format", "wav", "--audio-quality", "1", "--no-playlist",
+                     # 直接落成 16k 单声道：whisper 本来就要这个规格。不指定的话 yt-dlp 按源
+                     # 44.1k 立体声出 wav，一条 4 小时的直播录像就是 2.6GB 临时文件（实测这个合集
+                     # 里最长的一条 15018 秒），16k 单声道把它压到 ~460MB
+                     "--postprocessor-args", "FFmpegCmd:-ar 16000 -ac 1",
+                     "-o", os.path.join(workdir, src_glob + "%(ext)s")]
+        if with_section and cap:
+            # 只下前 cap 秒：一条 4 小时直播只转前 45 分钟，收益/成本平衡点在号主那边定的
+            cmd += ["--download-sections", "*0-%d" % cap]
+        ff = _ffmpeg_location()
+        if ff:
+            cmd += ["--ffmpeg-location", ff]
+        if ck_path:
+            cmd += ["--cookies", ck_path]
+        cmd.append(VIDEO_URL % one)
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=900 if not (with_section and cap) else AUDIO_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return None
+        except Exception as e:
+            return e
+
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=AUDIO_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return "", "音频下载超时（%ds）" % AUDIO_TIMEOUT
-    except Exception as e:
-        return "", "yt-dlp 调用异常: %s" % str(e)[:120]
+        proc = _run(with_section=bool(cap))
+        if cap and (proc is None or isinstance(proc, Exception)
+                    or (hasattr(proc, "returncode") and proc.returncode != 0)):
+            # 分段下载不可用（老 yt-dlp / 非 DASH 源）→ 退整段，下面用 ffmpeg 截
+            proc = _run(with_section=False)
     finally:
         if ck_path:
             try:
                 os.unlink(ck_path)
             except OSError:
                 pass
-    if proc is None or proc.returncode != 0:
+    if isinstance(proc, Exception):
+        return "", "yt-dlp 调用异常: %s" % str(proc)[:120]
+    if proc is None:
+        return "", "音频下载超时（%ds）" % (AUDIO_TIMEOUT if cap else 900)
+    if proc.returncode != 0:
         tail = [ln for ln in ((proc.stderr if proc else "") or "").strip().splitlines() if ln]
         return "", "取音频失败：%s" % ((tail[-1] if tail else "退出码异常")[:160])
-    wavs = [os.path.join(workdir, n) for n in os.listdir(workdir) if n.lower().endswith(".wav")]
+    wavs = [os.path.join(workdir, n) for n in os.listdir(workdir)
+            if n.startswith(src_glob) and n.lower().endswith(".wav")]
     if not wavs:
         return "", "音频下载完成但没找到 wav（yt-dlp 可能没装 ffmpeg 解码）"
     newest = max(wavs, key=os.path.getmtime)
     if os.path.getsize(newest) < 4096:
         return "", "音频文件是空的（这条可能被删了或是付费/会员专享）"
-    return newest, ""
+    if cap:
+        # 已经用 --download-sections 下成功的这一段通常就是 cap 秒；再截一次是幂等的，
+        # 兼容"退回整段下载"的那条路，也顺手保证时长上限。
+        err = _cut_audio(newest, final, start=0, seconds=cap)
+        if err:
+            return "", "音频截取失败：%s" % err
+        try:
+            os.remove(newest)
+        except OSError:
+            pass
+    else:
+        os.replace(newest, final)
+    _drop_partial(workdir, one + ".src")
+    return final, ""
+
+
+def _cleanup_asr_files(workdir: str, key: str) -> None:
+    """转写成功后清掉这条的音频/续转切段/进度文件。失败时**不清**，留给重启续跑。"""
+    for name in (key + ".wav", key + ".resume.wav", key + ".progress.json",
+                 key + ".progress.json.tmp"):
+        try:
+            os.remove(os.path.join(workdir, name))
+        except OSError:
+            pass
+
+
+def _save_json_atomic(path: str, data: dict) -> None:
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _load_json(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _transcribe_resumable(audio_path: str, key: str, workdir: str,
+                          model_size: str, transcribe_fn) -> tuple:
+    """分句级断点转写，返回 `(文本, 错误, 分句)`。
+
+    为什么必须能续：工作台重启会直接杀掉转写线程（11-02 真发生过），一条 45 分钟的
+    长录像从头再跑就是白烧 8 分钟机器时间。这里每解析出一句就把 `last_end` 落盘，
+    重启后从那个时间点把音频切出来接着转——已经转完的句子直接复用，最多重跑一句。
+    进度文件与音频同名前缀，且带截取刀长（asr45/asrfull），换刀长不会串。
+    """
+    prog_path = os.path.join(workdir, key + ".progress.json")
+    state = _load_json(prog_path)
+    segs = [s for s in (state.get("segs") or []) if isinstance(s, dict)]
+    if state.get("done") and state.get("text"):
+        return str(state.get("text") or ""), "", segs
+    state["segs"] = segs
+    start = float(state.get("last_end") or 0)
+    work_path, offset = audio_path, 0.0
+    if start > 1.0:
+        resume_path = os.path.join(workdir, key + ".resume.wav")
+        err = _cut_audio(audio_path, resume_path, start=start)
+        if err:
+            # 切不出来宁可从头跑，也不要把这条卡死；旧分句必须一起丢掉，否则会接出重复文本
+            print("[B 站 ASR] 续转切段失败（%s），从头转：%s" % (err, key), flush=True)
+            segs = []
+            state["segs"] = []
+            state["last_end"] = 0
+            start = 0.0
+        else:
+            work_path, offset = resume_path, start
+
+    def _on_segment(seg):
+        raw = {"start": float(seg.get("start") or 0) + offset,
+               "end": float(seg.get("end") or 0) + offset,
+               "text": str(seg.get("text") or "")}
+        segs.append(raw)
+        state["last_end"] = raw["end"]
+        # 每句都落盘：转写一句约 1-3 秒，JSON 几百 KB 的写入成本远低于重启重跑 45 分钟
+        _save_json_atomic(prog_path, state)
+
+    try:
+        text, _ = transcribe_fn(work_path, model_size=model_size, language="zh",
+                                tag=str(key)[:16], on_segment=_on_segment)
+    except TypeError as e:
+        # 转写入口不支持断点回调时不硬跑（会丢掉已解出的句子、接出重复文本）
+        return "", "转写入口不支持断点回调: %s" % str(e)[:120], segs
+    if text.startswith("[转写失败]"):
+        _save_json_atomic(prog_path, state)   # 已经转出来的句子留着，下次接着来
+        return "", text, segs
+    if not segs:
+        return "", "转写完成但没有产出任何分句", []
+    try:
+        try:
+            from src import asr_fix
+        except ImportError:
+            import asr_fix
+        asr_fix.normalize(segs)
+    except Exception as e:
+        print("[B 站 ASR] 规范化失败（保留原文）：%s" % e, flush=True)
+    final_text = "".join(str(s.get("text") or "") for s in segs)
+    state.update({"done": True, "text": final_text, "segs": segs})
+    _save_json_atomic(prog_path, state)
+    try:
+        os.remove(os.path.join(workdir, key + ".resume.wav"))
+    except OSError:
+        pass
+    return final_text, "", segs
 
 
 def transcribe_bvid(bvid: str, cookie: str = "", model_size: str = "base",
-                    workdir: str = "") -> tuple:
+                    workdir: str = "", max_seconds: int = 0) -> tuple:
     """一条 B 站稿件 → (转写文本, 错误)。取音频 → 转写 → 删临时文件。
 
     模型调用和出口那两道规范化（繁转简、术语表回改）不在这里，走 main.transcribe_audio
     那一份——抖音与 B 站共用，抄两份就会漂移。
     workdir 由调用方给（落 output/ 下，半途挂了还能看见是哪个文件）。
+    `max_seconds` 只对长录像生效：音频只取前 N 秒（见 download_audio）。
+    转写失败时音频与进度文件保留，工作台重启后会从上次分句时间点续转。
     """
     tmp = workdir or tempfile.mkdtemp(prefix="bili_asr_")
-    path, err = download_audio(bvid, tmp, cookie=cookie)
+    path, err = download_audio(bvid, tmp, cookie=cookie, max_seconds=max_seconds)
     if err:
         return "", err
     try:
         from main import transcribe_audio
     except Exception as e:
         return "", "转写入口不可用: %s" % str(e)[:120]
-    try:
-        text, _segs = transcribe_audio(path, model_size=model_size, language="zh",
-                                       tag=str(bvid)[:12])
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    if text.startswith("[转写失败]"):
-        return "", text
-    return text, ""
+    cap = max(0, int(max_seconds or 0))
+    key = "%s.asr%s" % (parse_bvid(bvid) or str(bvid), cap or "full")
+    text, err, _segs = _transcribe_resumable(path, key, tmp, model_size, transcribe_audio)
+    if not err:
+        _cleanup_asr_files(tmp, key)
+    return text, err
 
 
 VIDEO_TIMEOUT = 900          # 秒；整片（限 720p）比音频重，一条 5 分钟的片子实测几十秒
@@ -788,6 +971,9 @@ def download_video(bvid: str, workdir: str, cookie: str = "",
     cmd = exe + ["--no-warnings", "--quiet", "-f", fmt,
                  "--merge-output-format", "mp4", "--no-playlist",
                  "-o", os.path.join(workdir, "%(id)s.%(ext)s")]
+    ff = _ffmpeg_location()
+    if ff:
+        cmd += ["--ffmpeg-location", ff]
     if ck_path:
         cmd += ["--cookies", ck_path]
     cmd.append(VIDEO_URL % one)

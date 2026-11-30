@@ -104,13 +104,27 @@ def visual_path(folder, name):
 
 
 def card_visual(name):
-    """精确匹配条目名或专精所属职业，素材仅用于配图。"""
+    """精确匹配条目名或标题中含有的职业/专精别名，素材仅用于配图。"""
     from ..term_glossary import WOW_CLASSES
 
+    name = str(name or "")
     card = wow_card(name)
     if card.get("icon") or card.get("banner") or card.get("map_img"):
         return card
     owner = next((cls for cls in WOW_CLASSES if name.endswith(cls)), "")
+    if not owner:
+        alias_map = (
+            ("兽王猎", "猎人"), ("射击猎", "猎人"), ("生存猎", "猎人"), ("猎人", "猎人"),
+            ("狂暴战", "战士"), ("武器战", "战士"), ("防战", "战士"), ("战士", "战士"),
+            ("惩戒骑", "圣骑士"), ("防骑", "圣骑士"), ("奶骑", "圣骑士"), ("圣骑士", "圣骑士"),
+            ("暗牧", "牧师"), ("戒律牧", "牧师"), ("神牧", "牧师"), ("牧师", "牧师"),
+            ("冰法", "法师"), ("火法", "法师"), ("奥法", "法师"), ("法师", "法师"),
+            ("痛苦术", "术士"), ("恶魔术", "术士"), ("毁灭术", "术士"), ("术士", "术士"),
+            ("猫德", "德鲁伊"), ("熊德", "德鲁伊"), ("鸟德", "德鲁伊"), ("奶德", "德鲁伊"), ("德鲁伊", "德鲁伊"),
+            ("增强萨", "萨满祭司"), ("元素萨", "萨满祭司"), ("奶萨", "萨满祭司"), ("萨满", "萨满祭司"),
+            ("战斗贼", "潜行者"), ("刺杀贼", "潜行者"), ("敏锐贼", "潜行者"), ("盗贼", "潜行者"), ("潜行者", "潜行者"),
+        )
+        owner = next((target for token, target in alias_map if token in name), "")
     return (wow_card(owner) or wow_card("潜行者")) if owner == "盗贼" else wow_card(owner)
 
 

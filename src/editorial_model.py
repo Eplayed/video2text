@@ -158,24 +158,70 @@ def ground_wechat_cards(data, mother, sources):
     return dict(data, cards=cards, copy_text=copy, digest=lines[0], keyword_reply="")
 
 
+_BENIGN_PUNCT = set(" \t\r\n，。、；：！？,.!?;:\"'“”‘’（）()【】[]《》<>·—-")
+
+
+def _locate_normalized_quote(quote, raw_text):
+    """Locate quote in raw_text ignoring only whitespace/benign punctuation, returning verbatim slice."""
+    if quote in raw_text:
+        return quote
+    norm_raw = []
+    idx_map = []
+    for idx, ch in enumerate(raw_text):
+        if ch in _BENIGN_PUNCT:
+            continue
+        norm_raw.append(ch)
+        idx_map.append(idx)
+    norm_q = "".join(ch for ch in quote if ch not in _BENIGN_PUNCT)
+    if len(norm_q) < 10:
+        return None
+    haystack = "".join(norm_raw)
+    pos = haystack.find(norm_q)
+    if pos < 0:
+        return None
+    start = idx_map[pos]
+    end = idx_map[pos + len(norm_q) - 1] + 1
+    return raw_text[start:end]
+
+
+def _excerpts_for_video(vid, text):
+    excerpts = {}
+    refs = {}
+    for start in range(0, len(text), 245):
+        end = len(text) if len(text) <= 600 else min(start + 305, len(text))
+        chunk = text[start:end]
+        if len(chunk.strip()) < 12:
+            break
+        key = "%s:%d" % (vid, start)
+        excerpts[key] = chunk
+        refs[key] = {"video_id": int(vid), "start": start, "end": end, "quote": chunk}
+        if end == len(text):
+            break
+    return excerpts, refs
+
+
 def review_topic(requested, videos, config, checker=None):
     """A topic must be supported by an exact passage from an adopted primary video."""
     from . import guide_mother
 
     if len(videos) > 1:
         return _review_collection_topic(requested, videos, config, checker)
-    sources = {str(video["id"]): str(video.get("transcript") or "").strip() for video in videos}
+    video = videos[0]
+    vid_str = str(video["id"])
+    raw_text = str(video.get("transcript") or "").strip()
+    sources = {vid_str: raw_text}
     if not sources or all(len(text) < 40 for text in sources.values()):
         raise ValueError("主素材的可核对正文不足，请更换或补齐转写")
+    excerpts, refs = _excerpts_for_video(video["id"], raw_text)
     prompt = """你是选题核对编辑。判断主视频能否支撑一个单一、可核对的主题。
-选题标题只给方向。只能从 sources 的正文选择证据。标题夸张、只提到术语或没给完整步骤时，
+选题标题只给方向。只能从 excerpts 编号片段选择证据。标题夸张、只提到术语或没给完整步骤时，
 收窄到素材明确说过的具体机制、观察或建议。选题含多个职业或操作时，优先定位一个能单独回答的读者问题，
 片头口号和关注引导不能充当行动依据。没有可用证据时输出 ready=false。
-ready=true 时，quote 是一段连续原文，12 至 320 字，保留主体与条件。topic 是其中逐字
-出现的 2 至 24 字的主题名词短语。video_id 是 quote 所在的主素材 ID。
-输出 JSON：{"ready":true,"topic":"主题名词短语","video_id":"素材 ID","quote":"原句证据"}。
+ready=true 时，选 1 至 2 个最能证明该主题的连续片段编号放入 refs（逐字复制输入中的键名），
+并给出准确中性的 2 至 24 字主题名词短语 topic（保留主体与条件，不必因口播同音错别字强改词面）。
+输出 JSON：{"ready":true,"topic":"主题名词短语","refs":["素材ID:偏移"]}。
 证据不足时输出 JSON：{"ready":false,"reason":"缺少什么证据"}。
-输入：""" + json.dumps({"requested": requested or "", "sources": sources}, ensure_ascii=False)
+输入：""" + json.dumps({"requested": requested or "", "video_id": vid_str, "excerpts": excerpts}, ensure_ascii=False)
     for attempt in range(2):
         try:
             result = checker(prompt) if checker else guide_mother._client_json(config, prompt, max_tokens=1000)
@@ -189,12 +235,27 @@ ready=true 时，quote 是一段连续原文，12 至 320 字，保留主体与�
             raise ValueError("选题暂缓：" + (reason or "主视频没有足够清楚的原句支撑该主题"))
         if isinstance(result, dict) and result.get("ready") is True:
             topic = str(result.get("topic") or "").strip()
+            chosen = result.get("refs")
+            if (2 <= len(topic) <= 24 and "\n" not in topic
+                    and isinstance(chosen, list) and 1 <= len(chosen) <= 3
+                    and all(isinstance(key, str) and key in refs for key in chosen)):
+                spans = sorted((refs[key]["start"], refs[key]["end"]) for key in set(chosen))
+                start = spans[0][0]
+                end = spans[0][1]
+                for a, b in spans[1:]:
+                    if a <= end:
+                        end = max(end, b)
+                quote = raw_text[start:end].strip()
+                if len(quote) >= 12:
+                    return {"title": topic, "video_id": int(video["id"]), "quote": quote}
             quote = str(result.get("quote") or "").strip()
             video_id = str(result.get("video_id") or "")
-            if (2 <= len(topic) <= 24 and 12 <= len(quote) <= 320
-                    and topic in quote and quote in sources.get(video_id, "")):
-                return {"title": topic, "video_id": int(video_id), "quote": quote}
-        prompt += "\n上次引文或主题无法定位。请逐字复制正文中的连续原句与主题，保留原标点。"
+            if (2 <= len(topic) <= 24 and "\n" not in topic
+                    and 12 <= len(quote) <= 320 and video_id in sources):
+                located = _locate_normalized_quote(quote, sources[video_id])
+                if located:
+                    return {"title": topic, "video_id": int(video_id), "quote": located}
+        prompt += "\n上次引文或主题无法定位。请从输入 excerpts 逐字复制 1 至 2 个片段编号到 refs。"
     raise ValueError("选题暂缓：模型给出的主题或引文无法在主视频正文定位")
 
 

@@ -273,12 +273,16 @@ def _asr_normalize(segs):
 
 
 def transcribe_audio(audio_path: str, model_size: str = "small",
-                     language: str = "zh", tag: str = "", context: str = "") -> tuple:
+                     language: str = "zh", tag: str = "", context: str = "",
+                     on_segment=None) -> tuple:
     """已有音频文件 → (转写文本, 带时间戳的分句)。失败时文本是 "[转写失败] …"。
 
     为什么要单独拆这一层：B 站那条链路只下音频（一个合集 122 小时，下整片没有意义），
     抖音那条是下整片再抽音频。模型调用加上出口那两道规范化（繁转简、术语表回改）
     两边必须共用同一份——抄两遍就会漂移，"485 条转写里 276 条出来是繁体"就是这么来的。
+
+    `on_segment` 给长任务做断点：每解出一句就回调一次（传原始、未规范化的分句），
+    B 站那条链拿它把 `last_end` 落盘，工作台重启后从那个时间点续转。
     """
     log = tag or "ASR"
     segs = []
@@ -291,15 +295,29 @@ def transcribe_audio(audio_path: str, model_size: str = "small",
                 vad_filter=True, beam_size=1, initial_prompt=hot or None
             )
             # 时间戳必须留一份：帧池要拿「这一帧前后在说什么」去对图和论点，
-            # 原来这里 "".join(s.text) 把 start/end 丢了，图注就只能靠编
-            segs = [{"start": float(getattr(s, "start", 0) or 0),
+            # 原来这里 "".join(s.text) 把 start/end 丢了，图注就只能靠编。
+            # 逐句喂给 on_segment（而不是先 list 再回调）：长录像跑到一半被杀时，
+            # 已经解出来的句子必须已经在盘上。
+            for s in segments:
+                d = {"start": float(getattr(s, "start", 0) or 0),
                      "end": float(getattr(s, "end", 0) or 0),
-                     "text": str(getattr(s, "text", "") or "")} for s in segments]
+                     "text": str(getattr(s, "text", "") or "")}
+                segs.append(d)
+                if on_segment is not None:
+                    try:
+                        on_segment(dict(d))
+                    except Exception as cb_err:
+                        print("[%s] 断点回调失败（不影响转写）：%s" % (log, cb_err))
         else:
             model = _get_asr_model(model_size)
             result = model.transcribe(audio_path, language=language,
                                       initial_prompt=hot or None)
             segs = [{"start": 0.0, "end": 0.0, "text": (result.get("text") or "").strip()}]
+            if on_segment is not None:
+                try:
+                    on_segment(dict(segs[0]))
+                except Exception:
+                    pass
         trad, fixed = _asr_normalize(segs)
         text = "".join(s["text"] for s in segs)
         if trad or fixed:
@@ -502,8 +520,11 @@ def process_row(ws, row_idx: int, cookie: str,
             set_cell(ws, row_idx, "视频文案ASR", transcript)
             set_cell(ws, row_idx, "口播原文", transcript)
         else:
-            ws.cell(row_idx, COL["备注"], transcript)
-            print(f"[Row {row_idx}] ASR失败: {transcript}")
+            # 转写返回空串时如果原样写进去，备注就是空白的——事后查不出是没口播、
+            # 音频轨缺失还是模型静默失败。空结果必须落一句能追溯的原因。
+            reason = (transcript or "").strip() or "ASR返回空文本（无口播/音频为空/音频轨缺失）"
+            ws.cell(row_idx, COL["备注"], reason)
+            print(f"[Row {row_idx}] ASR失败: {reason}")
 
     # 4. AI 优化（如果配置了 API）
     if ai_config.get("api_key") and not ai_config.get("method") == "skip":

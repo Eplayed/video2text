@@ -898,6 +898,36 @@ def get_wechat_article_links(db_path: str | Path) -> set[str]:
 
 BILI_SHEET = "B站视频"
 
+# 只转近期内容的 UP 主：{作者: 天数}。超出窗口的老片留在库里当素材，但不再排队转写。
+# 号主 11-28 定：好赛雷切片只转最近 3 个月发布的，更早的不再转。
+# 放在查库这一层而不是只在界面上过滤：夜间自动补转、手动批量用的是同一条队列，
+# 只加在界面上会被夜间任务再排回来。
+ASR_MAX_AGE_DAYS = {"好赛雷切片": 90}
+
+
+def _bili_age_filter(where: list[str], params: list) -> None:
+    """给队列 SQL 追加"该 UP 主只取近期"的条件（就地改 where/params）。"""
+    for author, days in ASR_MAX_AGE_DAYS.items():
+        where.append("(COALESCE(author, '') <> ? OR COALESCE(published_at, '') "
+                     ">= datetime('now', 'localtime', ?))")
+        params.extend([author, "-%d days" % int(days)])
+
+
+def bili_pending_left(db_path: str | Path, season_author: str = "") -> int:
+    """还算在转写范围内的剩余条数（和 pending_bili_transcripts 同一套口径）。"""
+    conn = open_readonly(db_path)
+    try:
+        where = ["source_sheet = ?", "COALESCE(transcript, '') = ''"]
+        params: list = [BILI_SHEET]
+        if season_author:
+            where.append("COALESCE(author, '') = ?")
+            params.append(season_author)
+        _bili_age_filter(where, params)
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM videos WHERE " + " AND ".join(where), params).fetchone()[0])
+    finally:
+        conn.close()
+
 
 def insert_bilibili_videos(
     db_path: str | Path,
@@ -1172,25 +1202,25 @@ def insert_douyin_notes(
 
 
 def pending_bili_transcripts(db_path: str | Path, limit: int = 20,
-                             season_author: str = "", max_seconds: int = 0) -> list:
+                             season_author: str = "") -> list:
     """列出正文还空着的 B 站素材（合集整档入库后就是这个状态），从新往老。
 
     season_author 非空时只取这个 UP 主的（号主按合集补转写，不该顺手把别的号也排进去）。
-    max_seconds 非 0 时按条长截一刀：这个合集里最长的一条是 15018 秒（4 小时20 分的直播录像），
-    不截的话"补 20 条"里有几条一条就能吃掉一小时机器时间。
+    **长录像不再跳过**：这个合集里最长的一条是 15018 秒（4 小时 20 分的直播录像），
+    以前按条长截掉，38 条长录像永远转不到；现在照样列出来，转写时只取前
+    `BILI_ASR_MAX_MIN` 分钟（收益/成本平衡由调用方那一刀控制，不在查库这层丢数据）。
     """
     cap = max(1, int(limit or 20))
     conn = open_readonly(db_path)
     try:
-        sql = ("SELECT id, aweme_id, title, author, duration_sec, published_at, subs_status "
-               "FROM videos WHERE source_sheet = ? AND COALESCE(transcript, '') = ''")
+        where = ["source_sheet = ?", "COALESCE(transcript, '') = ''"]
         params: list = [BILI_SHEET]
         if season_author:
-            sql += " AND COALESCE(author, '') = ?"
+            where.append("COALESCE(author, '') = ?")
             params.append(season_author)
-        if int(max_seconds or 0) > 0:
-            sql += " AND COALESCE(duration_sec, 0) <= ?"
-            params.append(int(max_seconds))
+        _bili_age_filter(where, params)
+        sql = ("SELECT id, aweme_id, title, author, duration_sec, published_at, subs_status "
+               "FROM videos WHERE " + " AND ".join(where))
         sql += " ORDER BY published_at DESC, id DESC LIMIT ?"
         params.append(cap)
         return [_dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -1226,26 +1256,35 @@ def pending_bili_frames(db_path: str | Path, limit: int = 20,
         conn.close()
 
 
-def bili_pending_authors(db_path: str | Path, max_seconds: int = 0) -> list:
-    """按 UP 主统计"正文还空着"的 B 站素材：`[{author, n, last}]`，按**最新的积压**排。
+def bili_pending_authors(db_path: str | Path, clip_seconds: int = 0) -> list:
+    """按 UP 主统计"正文还空着"的 B 站素材：`[{author, n, last, secs, long_n}]`，按**最新的积压**排。
 
     自动链的排队判据需要它。原来只把"这一轮抓到新料"的号排进队列，于是
     今天没更新的号那 324 条积压（好赛雷切片，11-02 实测）一晚上都排不到一次，
     积压不会自己变小。这里给出"还有哪些号有待转写的料、各多少条"，
     让一晚剩下的额度有地方花。
     `last` 用 published_at 的最大值：先啃"最近还在更新"的号，排产表才吃得到新鲜料。
+    `clip_seconds` 非 0 时，`secs` 按"每条最多只转这么多秒"累计，`long_n` 数出超过这一刀
+    的条数——长录像现在不再跳过，只取前 N 分钟，所以它们要占真实片长的时间预算。
     """
     conn = open_readonly(db_path)
     try:
+        params: list = []
+        if int(clip_seconds or 0) > 0:
+            clip = int(clip_seconds)
+            secs_sql = ("SUM(CASE WHEN COALESCE(duration_sec, 0) > ? THEN ? "
+                        "ELSE COALESCE(duration_sec, 0) END) AS secs")
+            long_sql = ("SUM(CASE WHEN COALESCE(duration_sec, 0) > ? THEN 1 ELSE 0 END) AS long_n")
+            params.extend([clip, clip, clip])
+        else:
+            secs_sql = "SUM(COALESCE(duration_sec, 0)) AS secs"
+            long_sql = "0 AS long_n"
         sql = ("SELECT COALESCE(author, '') AS author, COUNT(*) AS n,"
-               " MAX(COALESCE(published_at, '')) AS last"
+               " MAX(COALESCE(published_at, '')) AS last,"
+               " %s, %s"
                " FROM videos WHERE source_sheet = ? AND COALESCE(transcript, '') = ''"
-               " AND COALESCE(author, '') <> ''")
-        params: list = [BILI_SHEET]
-        if int(max_seconds or 0) > 0:
-            # 只算这一档真能转写的条数：长录像根本不会下，按它排队等于把额度记在空账上
-            sql += " AND COALESCE(duration_sec, 0) <= ?"
-            params.append(int(max_seconds))
+               " AND COALESCE(author, '') <> ''" % (secs_sql, long_sql))
+        params.append(BILI_SHEET)
         sql += " GROUP BY author ORDER BY last DESC, n DESC"
         return [_dict(r) for r in conn.execute(sql, params).fetchall()]
     finally:

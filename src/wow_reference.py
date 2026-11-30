@@ -32,7 +32,7 @@ PROFS = ["炼金术", "锻造", "附魔", "工程学", "制皮", "裁缝", "采�
          "剥皮", "烹饪", "钓鱼", "急救", "野营"]
 
 BUDGET = 1500          # 整块（含纪律说明）的字符预算，超了就砍后面的组
-MAX_TALENTS = 60       # 单个职业天赋上限（实测最多 56 条，等于整树全给）
+MAX_TALENTS = 80       # 单个职业天赋上限（实测最多 56 条，等于整树全给）
 MAX_RECIPES = 18       # 单个专业给的配方/材料条数
 MAX_PROFS = 4          # 最多带几个专业：实测 3 个会把「制皮」挤掉（它只有 2 条命中，
                        # 而它恰恰是营地帐篷那条最需要的），4 个仍在预算内
@@ -172,10 +172,30 @@ def build_block(videos: List[Dict[str, Any]]) -> str:
     def about(word):
         return (word in titles) or (text.count(word) >= 3)
 
+    class_aliases = {
+        "圣骑士": ("圣骑", "惩戒骑", "防骑", "奶骑"),
+        "德鲁伊": ("小德", "鸟德", "猫德", "熊德", "奶德"),
+        "猎人": ("兽王猎", "射击猎", "生存猎", "兽房列"),
+        "法师": ("冰法", "火法", "奥法"),
+        "牧师": ("暗牧", "神牧", "戒律牧"),
+        "潜行者": ("盗贼", "战斗贼", "刺杀贼", "敏锐贼"),
+        "萨满祭司": ("萨满", "增强萨", "元素萨", "奶萨"),
+        "术士": ("痛苦术", "恶魔术", "毁灭术"),
+        "战士": ("狂暴战", "武器战", "防战"),
+    }
+    hit_names = {n for n in terms if len(n) >= 3 and n in text}
+    def about_class(cls):
+        if about(cls):
+            return True
+        if any(a in titles or text.count(a) >= 2 for a in class_aliases.get(cls, ())):
+            return True
+        return sum(1 for n in hit_names if terms[n].get("src") == cls) >= 2
+
     picked = 0
-    for cls in [c for c in CLASSES if about(c)]:
-        names = sorted(n for n, r in terms.items() if r.get("kind") == "天赋" and r.get("src") == cls)
-        if names and not emit("%s天赋实名（%d 条）：%s" % (cls, len(names), "、".join(names[:MAX_TALENTS]))):
+    for cls in [c for c in CLASSES if about_class(c)]:
+        names = sorted(n for n, r in terms.items()
+                       if r.get("kind") in ("天赋", "技能") and r.get("src") == cls)
+        if names and not emit("%s技能/天赋实名（%d 条）：%s" % (cls, len(names), "、".join(names[:MAX_TALENTS]))):
             break
         picked += 1
         if picked >= 2:          # 一棵树 50 多条，两棵就到这块的天花板了
@@ -200,7 +220,6 @@ def build_block(videos: List[Dict[str, Any]]) -> str:
         cands.sort(key=lambda x: (-x[0], x[1], x[2]))
         return [c[2] for c in cands]
 
-    hit_names = {n for n in terms if len(n) >= 3 and n in text}
     # 按「素材里已命中该专业几条」排序，只带最相关的前 3 个：
     # 实测素材横跨 8 个专业时全带会撑到 1700 多字，把真正有用的制皮/烹饪挤到预算外
     qualified = []

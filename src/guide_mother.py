@@ -554,6 +554,8 @@ why 只写失败原因，至多 60 字；ok 必须是布尔值。"""
         for i, (key, text, _refs) in enumerate(batch):
             check = checks[str(i)]
             refs = [points[index - 1]["point_id"] for index in check.get("refs", [])]
+            if not refs and _refs and check.get("ok"):
+                refs = [points[index - 1]["point_id"] for index in _refs]
             if key is not None:
                 for equivalent in repeated[(text, tuple(_refs))]:
                     result["field_sources"][equivalent] = {"point_ids": refs, "navigation": check.get("nav") is True}
@@ -664,10 +666,29 @@ def audit_output(mother, plan, publish, ai_config, checker=None, source_text="")
         exact = _exact_field_sources(fields, points, literal_only=editorial)
         tier_refs = plan.get("checklist_tier_refs") or {}
         fields_for_model = {}
+        line_refs = plan.get("checklist_line_refs") or {}
+        checklist_title_refs = (
+            [pid for pid, pt in points.items() if pt.get("priority") == "must"][:3]
+            if plan.get("checklist_revision") else []
+        )
         for field, text in fields.items():
             refs = (exact.get(field) or {}).get("point_ids") or []
             if not refs and text in tier_refs and tier_refs[text] in points:
                 refs = [tier_refs[text]]
+            if not refs and line_refs and (field.startswith("publish.copy_text.") or field.startswith("publish.xhs_copy.")):
+                matched_pids = []
+                for line_key, pids in line_refs.items():
+                    if line_key in text or line_key.rstrip("。") in text:
+                        matched_pids.extend(pid for pid in pids if pid in points)
+                for grp, tid in tier_refs.items():
+                    if tid in points and (text.startswith(grp + "\n") or ("\n" + grp + "\n") in text or text == grp):
+                        matched_pids.append(tid)
+                if matched_pids:
+                    refs = list(dict.fromkeys(matched_pids))
+            if (not refs and checklist_title_refs and text == plan.get("title")
+                    and (field.startswith("publish.tt_titles_") or field.startswith("publish.xhs_titles_")
+                         or field == "page_1.title")):
+                refs = list(checklist_title_refs)
             fields_for_model[field] = {"text": text, "point_ids": refs}
         result = (checker(mother, output, ai_config, source_text) if checker
                   else _model_compare(mother, output, ai_config, source_text, mappings, fields_for_model))

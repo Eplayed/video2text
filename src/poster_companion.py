@@ -1,12 +1,12 @@
-"""已核攻略的公众号版本与跑本助手宣传素材。"""
+"""已核攻略的公众号版本与跑本无限助手宣传素材。"""
 import copy
 import json
 import shutil
 from pathlib import Path
 
 
-MINI_COPY = "想查副本入口、任务和掉落，可以打开「跑本助手」的副本手册。"
-MINI_CARD = "在公众号编辑器的「小程序」中选择「跑本助手」，关联副本手册页并插入原生卡片。"
+MINI_COPY = "想查副本入口、任务和掉落，可以打开「跑本无限助手」的副本手册。"
+MINI_CARD = "在公众号编辑器的「小程序」中选择「跑本无限助手」，关联副本手册页并插入原生卡片。"
 
 
 def _write_manifest(folder, manifest):
@@ -18,10 +18,16 @@ def add_mini_promo(folder, manifest, asset):
     """宣传素材属于公众号文末，独立于攻略画面与已核游戏结论。"""
     if manifest.get("publish_channel") != "wechat":
         return None
+    from . import marketing_hooks
+    hook = marketing_hooks.resolve_for_manifest(manifest)
+    enabled = hook.get("enabled", True)
+    copy_line = hook.get("wechat_tail") or MINI_COPY
+    page_path = hook.get("page_path") or "pages/dungeons/index"
+    card_hint = "在公众号编辑器的「小程序」中选择「跑本无限助手」，关联页面并插入原生卡片。"
     target = "mini-dungeons.png"
-    promo = {"copy": MINI_COPY, "card_hint": MINI_CARD,
-             "page_path": "pages/dungeons/index", "image": ""}
-    if Path(asset).is_file():
+    promo = {"enabled": enabled, "copy": copy_line if enabled else "", "card_hint": card_hint,
+             "page_path": page_path, "image": "", "genre": hook.get("active_genre", "default")}
+    if enabled and Path(asset).is_file():
         shutil.copyfile(asset, folder / target)
         promo["image"] = target
     manifest["mini_promo"] = promo
@@ -89,13 +95,22 @@ def render_wechat(stage, summary, ai_config, plan, publish, render, asset, prima
         lines.extend(["![攻略配图 %d](%s)" % (index + 1 - int(has_cover), filename), ""])
     if manifest.get("public_source_note"):
         lines.extend([manifest["public_source_note"], ""])
-    lines.extend([promo["copy"], ""])
-    if promo["image"]:
-        lines.extend(["![跑本助手副本手册界面](%s)" % promo["image"], ""])
+    if promo.get("enabled", True) and promo.get("copy"):
+        lines.extend([promo["copy"], ""])
+        if promo["image"]:
+            lines.extend(["![跑本无限助手界面](%s)" % promo["image"], ""])
     (folder / "article.md").write_text("\n".join(lines), encoding="utf-8")
+    article_html_url = prefix + "article.html"
+    try:
+        from . import ningjing_studio
+        ningjing_studio.render_poster_companion_html(folder, manifest, plan, promo)
+        manifest["article_html_url"] = article_html_url
+    except Exception as _nj_err:
+        print(f"[poster_companion] ningjing html 跳过: {_nj_err}", flush=True)
     _write_manifest(folder, manifest)
     return {
         "article_url": prefix + "article.md",
+        "article_html_url": prefix + "article.html",
         "manifest_url": prefix + "manifest.json",
         "pages": [{"url": row["url"]} for row in manifest["pages"]],
         "promo": {**promo, "image_url": prefix + promo["image"] if promo["image"] else ""},
