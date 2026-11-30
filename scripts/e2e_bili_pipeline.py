@@ -10,6 +10,7 @@
 
 用法：python3 scripts/e2e_bili_pipeline.py      末行 ALL_OK 才算通过
 """
+import json
 import os
 import sys
 import tempfile
@@ -109,6 +110,7 @@ def test_job_split():
 
     calls = {"video": [], "audio": []}
     written = []
+    clips = []
     orig = (webapp.content_store.pending_bili_transcripts,
             webapp.content_store.set_video_transcript, bf.transcribe_with_frames,
             bf.transcribe_bvid, bf.free_gb, bf.sweep_stale_tmp,
@@ -117,14 +119,15 @@ def test_job_split():
     bf.free_gb = lambda p="": 28.0
     bf.sweep_stale_tmp = lambda *a, **k: (0, 0)
     rows = [{"id": 1, "aweme_id": "BVshort", "duration_sec": 240, "title": "无限服快讯"},
-            {"id": 2, "aweme_id": "BVlong", "duration_sec": 40 * 60, "title": "四小时录像"}]
+            {"id": 2, "aweme_id": "BVlong", "duration_sec": 4 * 3600, "title": "四小时录像"}]
 
     def frames(bvid, cookie="", model_size="small", workdir="", pool_key=""):
         calls["video"].append(bvid)
         return "正文" * 100, "", 18
 
-    def only(bvid, cookie="", model_size="base", workdir=""):
+    def only(bvid, cookie="", model_size="base", workdir="", **kw):
         calls["audio"].append(bvid)
+        clips.append(kw.get("max_seconds"))
         return "正文" * 100, ""
 
     webapp.content_store.pending_bili_transcripts = lambda *a, **k: rows
@@ -136,10 +139,14 @@ def test_job_split():
         got = webapp._bili_transcribe_job(lambda m: None, "某号", 2, "small", 45, 20, "")
         ck("短的走整片+抽帧，长的走音频-only（分档判据是条长，不是拍脑袋）",
            calls["video"] == ["BVshort"] and calls["audio"] == ["BVlong"], str(calls))
+        ck("4 小时长录像不跳过：只把前 45 分钟交给转写（2700 秒截取刀）",
+           clips == [2700], str(clips))
         ck("两条正文都落库", written == [1, 2], str(written))
         ck("回执念得出关键帧数与「太长没抽帧」（不许只报转写完成）",
            "关键帧 1 条 / 18 张" in got["note"] and "另有 1 条超 20 分钟只转写没抽帧" in got["note"],
            got["note"][:120])
+        ck("回执写明长录像只转前 45 分钟（号主能对账）",
+           "1 条超 45 分钟的长录像只转前 45 分钟" in got["note"], got["note"][-120:])
         ck("0 元这句话写进回执（号主最在意哪一步花钱）", "0 元" in got["note"], "")
 
         written[:] = []
@@ -175,7 +182,7 @@ def test_auto_chain():
     webapp._bili_job_start = lambda kind, fn: (started.append((kind, fn)), True)[1]
     # 这一节测的是"同步抓完 → 记账 → 收尾起一个作业"，积压补啃另开一节测；
     # 不桩掉它就会去查生产库，生产库有没有积压会把这条断言变成随机数
-    webapp._bili_chain_backlog = lambda: ([], {})
+    webapp._bili_chain_backlog = lambda: ([], {}, {})
     webapp._bili_chain_save([])
     NIGHT = dt.datetime(2026, 11, 3, 2, 20)          # 窗口内
     try:
@@ -428,7 +435,7 @@ def test_chain_window():
     webapp._bili_job_start = lambda kind, fn: (started.append((kind, fn)), True)[1]
     # 积压从生产库里查，这条线只测"额度怎么分、什么时候起作业"，所以桩掉；
     # 真要测积压补啃，下面 test_chain_drain 自己换一份桩
-    webapp._bili_chain_backlog = lambda: ([], {})
+    webapp._bili_chain_backlog = lambda: ([], {}, {})
     webapp._bili_chain_save([])
     try:
         ck("窗口内（02:00 / 06:59）允许起作业",
@@ -546,7 +553,7 @@ def test_chain_drain():
     # 11-02 的真实形状：两个号各 20 条待转，另一个号压着 324 条积压
     backlog = [("Tony兔兔鸡", 20), ("漫步魔兽", 20), ("好赛雷切片", 324)]
     pend = {a: n for a, n in backlog}
-    webapp._bili_chain_backlog = lambda: (list(backlog), dict(pend))
+    webapp._bili_chain_backlog = lambda: (list(backlog), dict(pend), {})
     seen = []
     webapp._bili_transcribe_job = (
         lambda p, a, l, m, mm, fm, c, mode="asr": (seen.append((a, l, mode)),
@@ -630,9 +637,9 @@ def test_chain_drain():
        "_bili_chain_tick()" in loop_body, loop_body[:50])
 
 
-# ── 9. 积压查询：按号统计"正文还空着"的条数（补啃排队的依据）────────────────
+# ── 9. 积压查询：按号统计"正文还空着"的条数（长录像也算，片长按截取刀长折算）──
 def test_pending_authors():
-    print("\n== 9. 积压按号统计：只算转得动的，最新的号排前面 ==")
+    print("\n== 9. 积压按号统计：长录像也计入，片长按前 45 分钟折算 ==")
     from src import content_store as cs
 
     wd = tempfile.mkdtemp(prefix="bili_pending_")
@@ -659,26 +666,110 @@ def test_pending_authors():
         conn.commit()
         conn.close()
 
-        rows = cs.bili_pending_authors(db, max_seconds=45 * 60)
+        rows = cs.bili_pending_authors(db, clip_seconds=45 * 60)
         got = {r["author"]: r["n"] for r in rows}
-        ck("按号统计只数 B 站表里正文空着的（好赛雷 2 条，不是 3 条）",
-           got == {"好赛雷切片": 2, "漫步魔兽": 1}, str(rows))
-        ck("超条长上限的根本转不动，不许记进积压账（那条 4 小时的不算）",
-           all(r["n"] == 2 for r in rows if r["author"] == "好赛雷切片"), str(rows))
-        ck("反面：不设上限时那条长录像会被数进来（证明过滤真在起作用）",
-           {r["author"]: r["n"] for r in cs.bili_pending_authors(db)}
-           == {"好赛雷切片": 3, "漫步魔兽": 1}, "")
+        ck("按号统计 B 站表里正文空着的（好赛雷 3 条：两条短的 + 一条长录像）",
+           got == {"好赛雷切片": 3, "漫步魔兽": 1}, str(rows))
+        hao = next(r for r in rows if r["author"] == "好赛雷切片")
+        ck("长录像不再跳过：4 小时那条也计入积压，但片长按前 45 分钟折算（300+300+2700 秒）",
+           hao["long_n"] == 1 and int(hao["secs"]) == 3300, str(hao))
+        ck("短素材片长照实累计（不是一刀切全按 45 分钟算）",
+           next(r for r in rows if r["author"] == "漫步魔兽")["secs"] == 300, str(rows))
+        ck("换更短的截取刀长时按新刀长折算（240 秒 × 3 条）",
+           all(int(r["secs"]) == 240 * 3 and int(r["long_n"]) == 3
+               for r in cs.bili_pending_authors(db, clip_seconds=240)
+               if r["author"] == "好赛雷切片"), "")
         ck("作者为空的行不进排队（否则一个空号名占一份额度）",
            "" not in got, str(rows))
         ck("按最新积压排：最近还在更新的号在前（排产表吃新鲜料）",
            [r["author"] for r in rows] == ["漫步魔兽", "好赛雷切片"], str(rows))
-        ck("上限按秒传：只给 4 分钟上限时 5 分钟的一条也不算积压",
-           cs.bili_pending_authors(db, max_seconds=240) == [], "")
     finally:
         try:
             conn.close()
         except Exception:
             pass
+
+
+# ── 10. 重启续转：分句 checkpoint 落盘，重启后从上次时间点接着转 ─────────────
+def test_resume_after_restart():
+    print("\n== 10. 重启续转：分句 checkpoint + 音频复用 ==")
+    wd = tempfile.mkdtemp(prefix="bili_resume_")
+    key = "BV1rs.asr45"
+    audio = os.path.join(wd, key + ".wav")
+    open(audio, "wb").write(b"x" * 8192)      # 已有音频：download_audio 会直接复用
+    prog = os.path.join(wd, key + ".progress.json")
+
+    def first(path, **kw):
+        cb = kw.get("on_segment")
+        cb({"start": 0.0, "end": 5.0, "text": "第一句"})
+        cb({"start": 5.0, "end": 9.0, "text": "第二句"})
+        return "[转写失败] 进程被杀", []       # 模拟工作台重启打断
+
+    text, err, _segs = bf._transcribe_resumable(audio, key, wd, "base", first)
+    st = json.load(open(prog, encoding="utf-8"))
+    ck("转写失败也保留已解出的分句与 last_end（重启后不用从头跑）",
+       text == "" and "进程被杀" in err and len(st.get("segs") or []) == 2
+       and float(st.get("last_end") or 0) == 9.0, str(st)[:120])
+
+    seen = {}
+    orig_cut = bf._cut_audio
+    bf._cut_audio = lambda src, dst, start=0.0, seconds=0: (
+        open(dst, "wb").write(b"y" * 8192), "")[1]
+
+    def second(path, **kw):
+        seen["path"] = os.path.basename(path)
+        kw["on_segment"]({"start": 0.0, "end": 4.0, "text": "第三句"})
+        return "第一句第二句第三句", []
+
+    try:
+        text2, err2, segs2 = bf._transcribe_resumable(audio, key, wd, "base", second)
+    finally:
+        bf._cut_audio = orig_cut
+    ck("续转从 last_end 切出剩余音频，而不是把整条重下一遍",
+       seen.get("path") == key + ".resume.wav", str(seen))
+    ck("续转把前两轮的分句接起来（时间戳顺延到 9 秒之后）",
+       err2 == "" and "第一句" in text2 and "第三句" in text2
+       and segs2[-1]["start"] >= 9.0, str(segs2[-2:]))
+    st2 = json.load(open(prog, encoding="utf-8"))
+    ck("跑完才标 done；音频与进度文件由 transcribe_bvid 成功路径统一清掉",
+       st2.get("done") is True and st2.get("text") == text2, str(st2)[:100])
+
+
+# ── 11. 作业计划落盘：窗口内续跑、窗口外排回队列（重启不吃计划）──────────────
+def test_job_resume_plan():
+    print("\n== 11. 重启吃掉转写计划：窗口内续跑、窗口外排回队列 ==")
+    import datetime as dt
+    import app as webapp
+
+    tmp_state = os.path.join(tempfile.mkdtemp(prefix="bili_job_"), "state.json")
+    orig = (webapp.BILI_CHAIN_STATE, webapp._bili_job_start, dict(webapp._bili_job))
+    webapp.BILI_CHAIN_STATE = tmp_state
+    webapp._bili_job["running"] = False
+    started = []
+    webapp._bili_job_start = lambda kind, fn: (started.append((kind, fn)), True)[1]
+    try:
+        webapp._bili_job_state_write({"kind": "asr-auto",
+                                      "spec": {"plan": [["好赛雷切片", 12]]},
+                                      "running": True})
+        webapp._bili_job["running"] = False
+        note = webapp._bili_resume_interrupted(dt.datetime(2026, 11, 3, 2, 30))
+        ck("窗口内直接续跑上次被打断的计划（不从头、不重新记账）",
+           [k for k, _f in started] == ["asr-auto"] and "续跑" in note
+           and webapp._bili_job_state_read().get("running") is True, note)
+
+        del started[:]
+        webapp._bili_job_state_write({"kind": "asr-auto",
+                                      "spec": {"plan": [["好赛雷切片", 12]]},
+                                      "running": True})
+        webapp._bili_job["running"] = False
+        note2 = webapp._bili_resume_interrupted(dt.datetime(2026, 11, 3, 9, 0))
+        q = dict(webapp._bili_chain_load())
+        ck("窗口外不动 CPU：计划排回队列，下一晚接着跑",
+           not started and "排回队列" in note2 and q.get("好赛雷切片") == 12, note2)
+    finally:
+        webapp.BILI_CHAIN_STATE = orig[0]
+        webapp._bili_job_start = orig[1]
+        webapp._bili_job["running"] = orig[2].get("running", False)
 
 
 if __name__ == "__main__":
@@ -690,6 +781,8 @@ if __name__ == "__main__":
     test_chain_window()
     test_chain_drain()
     test_pending_authors()
+    test_resume_after_restart()
+    test_job_resume_plan()
     if FAILS:
         print("\nFAILED %d 条：%s" % (len(FAILS), "、".join(FAILS)))
         sys.exit(1)
