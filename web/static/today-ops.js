@@ -27,6 +27,126 @@
   let requestId = 0;
   let refreshTimer;
   let snapshot = null;
+  // NINGJING_TODAY_HOOK
+  let njMap = {by_slot: {}, by_summary: {}};
+  const njActiveSlots = new Map();
+
+  async function loadNjMap() {
+    try {
+      const res = await fetch('/api/ningjing/today_map', {cache: 'no-store'});
+      const d = await res.json();
+      if (d && d.ok) njMap = {by_slot: d.by_slot || {}, by_summary: d.by_summary || {}};
+    } catch (_e) {}
+  }
+
+  function findNjInfo(topic) {
+    const sid = topic.summary_id || (topic.job || {}).summary_id;
+    if (sid && njMap.by_summary[String(sid)]) return njMap.by_summary[String(sid)];
+    if (topic.slot_key && njMap.by_slot[topic.slot_key]) return njMap.by_slot[topic.slot_key];
+    return null;
+  }
+
+  async function pushNjDraft(packId, btn, statusEl, force = false) {
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = force ? '⏳ 原地更新原草稿…' : '⏳ 推草稿箱…';
+    try {
+      const resp = await fetch('/api/ningjing/push_wechat_draft', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({pack_id: packId, force: Boolean(force)})
+      });
+      const d = await resp.json().catch(() => ({}));
+      if (resp.status === 409 && d.duplicate && !force) {
+        btn.disabled = false;
+        btn.textContent = old;
+        if (window.confirm('⚠️ 防重复推送拦截：\n' + (d.error || '该图包已推过草稿箱') + '\n\n点击「确定」将原地覆盖更新已有草稿（不新建第二份），点击「取消」放弃。')) {
+          return await pushNjDraft(packId, btn, statusEl, true);
+        }
+        if (statusEl) {
+          statusEl.className = 'today-reason';
+          statusEl.textContent = '🛡️ 已拦截重复推送，保留原草稿不变。';
+        }
+        return;
+      }
+      if (!resp.ok || !d.ok) throw new Error(d.error || ('推送失败（' + resp.status + '）'));
+      if (statusEl) {
+        statusEl.className = 'today-reason';
+        statusEl.textContent = (d.action === 'update' ? '✅ 已原地更新原草稿' : '✅ 已推送公众号草稿箱')
+          + '（media_id: ' + d.media_id + '）';
+      }
+      await loadNjMap();
+      if (snapshot) render(snapshot);
+    } catch (err) {
+      if (statusEl) {
+        statusEl.className = 'today-error';
+        statusEl.textContent = errorMessage(err);
+      } else {
+        alert(errorMessage(err));
+      }
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+
+  async function startNingjing(topic, channel, btn, supplements, statusEl) {
+    btn.disabled = true;
+    btn.textContent = '⏳ 提交宁静风…';
+    if (statusEl) {
+      statusEl.className = 'today-reason';
+      statusEl.textContent = '正在读取素材并启动大模型结构化拆分…';
+    }
+    try {
+      const sel = supplements ? supplements.selection() : {};
+      const payload = {
+        channel,
+        slot_key: topic.slot_key,
+        title: topic.title,
+        summary_id: topic.summary_id || (topic.job || {}).summary_id || null,
+        video_ids: (topic.materials || []).map(m => m.video_id).filter(Boolean),
+        supplement_ids: sel.supplement_ids || [],
+      };
+      const startRes = await json('/api/ningjing/from_today', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      if (!startRes.ok) throw new Error(startRes.error || '提交失败');
+      const jobId = startRes.job_id;
+      njActiveSlots.set(topic.slot_key, jobId);
+      const timer = setInterval(async () => {
+        try {
+          const jr = await json('/api/ningjing/job/' + encodeURIComponent(jobId));
+          if (statusEl && jr.progress) statusEl.textContent = '⏳ ' + jr.progress;
+          if (!jr.running) {
+            clearInterval(timer);
+            njActiveSlots.delete(topic.slot_key);
+            if (jr.error) {
+              if (statusEl) {
+                statusEl.className = 'today-error';
+                statusEl.textContent = '宁静风生成失败：' + jr.error;
+              }
+              btn.disabled = false;
+              btn.textContent = '📘 重试宁静风';
+            } else {
+              await loadNjMap();
+              if (snapshot) render(snapshot);
+            }
+          }
+        } catch (e) {
+          clearInterval(timer);
+          njActiveSlots.delete(topic.slot_key);
+          btn.disabled = false;
+          btn.textContent = '📘 重试宁静风';
+        }
+      }, 2000);
+    } catch (err) {
+      if (statusEl) {
+        statusEl.className = 'today-error';
+        statusEl.textContent = errorMessage(err);
+      }
+      btn.disabled = false;
+      btn.textContent = '📘 一键生成宁静风';
+    }
+  }
 
   function errorMessage(error) {
     return error && error.message ? error.message : String(error);
@@ -187,7 +307,19 @@
   function render(data) {
     if (!data.topics.length) {
       list.replaceChildren(text('p', '近期没有未做过的新题，可在下方输入话题搜索素材。'));
-    } else renderTopics(list, data.topics, data);
+    } else {
+      renderTopics(list, data.topics, data);
+      if (data.mix_summary) {
+        const ms = data.mix_summary;
+        const bar = document.createElement('div');
+        bar.className = 'today-mix-bar';
+        bar.textContent = '📊 排产分工（目标 ' + ms.target_a_pct + '% A类 / ' + ms.target_b_pct
+          + '% B类）：今日推荐 A类 ' + ms.actual_a + ' 篇（' + ms.actual_a_pct + '%）· B类 '
+          + ms.actual_b + ' 篇（' + ms.actual_b_pct + '%）｜候选池 A=' + ms.pool_a + ' / B=' + ms.pool_b
+          + '｜公众号每日最多开 ' + (ms.daily_notify_cap || 1) + ' 次群发通知（仅给 A类），B类关闭通知吃搜一搜';
+        list.prepend(bar);
+      }
+    }
     existing.hidden = !data.existing.length;
     existing.querySelector('summary').textContent = '待审与在制稿件 · ' + data.existing.length + ' 篇';
     if (busyChannel()) existing.open = true;
@@ -207,8 +339,18 @@
       card.dataset.slot = topic.slot_key;
       const head = document.createElement('header');
       const stage = job.running ? '生成中' : notice ? '草稿待修改' : topic.stage;
+      if (topic.tier) {
+        const tierBadge = text('span', topic.tier_label || (topic.tier + '类'),
+          'today-tier ' + (topic.tier === 'A' ? 'today-tier-a' : 'today-tier-b'));
+        head.append(tierBadge);
+      }
       head.append(text('h3', topic.title), text('span', stage, notice ? 'today-tag today-error' : 'today-tag'));
-      card.append(head, text('p', topic.reason, 'today-reason'));
+      card.append(head);
+      if (topic.publish_advice) {
+        card.append(text('p', '📣 分发策略：' + topic.publish_advice
+          + (topic.short_title ? (' ｜ 小绿书短标题（' + topic.short_title.length + '字）：' + topic.short_title) : ''), 'today-advice'));
+      }
+      card.append(text('p', topic.reason, 'today-reason'));
       if (topic.angle) card.append(text('p', topic.angle));
       if (topic.materials.length) {
         const materials = document.createElement('ul');
@@ -241,16 +383,19 @@
             () => openPosterDialog(topic.summary_id, {channel: data.channel, checklist: true})));
         }
       } else if (!job.running && topic.form === 'guide' && (topic.summary_id || job.summary_id)) {
-        const collection = topic.custom && topic.materials.length > 1;
-        actions.append(button(topic.custom && !collection ? '查看整合稿' : '核对攻略清单',
-          () => openTopic(topic, data.channel), true));
-        if (collection) actions.append(button('查看整合稿', () => openSummary(topic.summary_id || job.summary_id)));
+        const sid = Number(topic.summary_id || job.summary_id);
+        actions.append(button('⚡ 一键出图直达成品', () => {
+          if (typeof pkOneClickToDetail === 'function') pkOneClickToDetail(sid, data.channel);
+          else openTopic(topic, data.channel);
+        }, true));
+        actions.append(button('手动微调清单', () => openPosterDialog(sid, {channel: data.channel, checklist: true})));
+        actions.append(button('看整合稿', () => openSummary(sid)));
       } else if (notice) {
         actions.append(button('修改草稿', () => openTopic(topic, data.channel), true));
       } else {
         const hasSummary = Boolean(topic.summary_id || job.summary_id);
-        const generate = button(job.running ? '生成中…' : hasSummary ? '继续生成图文'
-          : failure ? '重试生成' : '生成待审稿',
+        const generate = button(job.running ? '生成中…' : hasSummary ? '⚡ 继续生成图文成品'
+          : failure ? '⚡ 重试一键生成' : '⚡ 一键生成图文成品',
           () => start(topic, data.channel, generate, supplements ? supplements.selection() : {}), true);
         generate.disabled = Boolean(busyChannel()) || !data.generation_enabled;
         actions.append(generate);
@@ -258,7 +403,32 @@
           actions.append(button('查看并编辑草稿', () => openTopic(topic, data.channel)));
         }
       }
-      card.append(actions);
+      const njStatus = document.createElement('p');
+      njStatus.className = 'today-reason';
+      const njInfo = findNjInfo(topic);
+      if (topic.materials.length || topic.summary_id || job.summary_id) {
+        const njBtn = button(njInfo ? '🔄 重生宁静风' : '📘 一键生成宁静风', () => {
+          njStatus.hidden = false;
+          startNingjing(topic, data.channel, njBtn, supplements, njStatus);
+        }, !njInfo && !topic.has_package);
+        njBtn.style.borderColor = '#C9A45C';
+        actions.append(njBtn);
+      }
+      if (njInfo) {
+        const previewBtn = button('👁 宁静排版预览', () => window.open(njInfo.article_html_url, '_blank'), true);
+        const carouselBtn = button('📝 小绿书/头条图文', () => window.open(njInfo.carousel_preview_url || ('/ningjing/carousel/' + encodeURIComponent(njInfo.pack_id)), '_blank'));
+        const pushBtn = button(njInfo.draft_receipt ? '✅ 再推草稿箱' : '🚀 推公众号草稿箱', () => {
+          njStatus.hidden = false;
+          pushNjDraft(njInfo.pack_id, pushBtn, njStatus);
+        });
+        actions.append(previewBtn, carouselBtn, pushBtn);
+        njStatus.textContent = njInfo.draft_receipt
+          ? '📘 宁静风已就绪 · 已推草稿箱（' + njInfo.draft_receipt.pushed_at + '）'
+          : '📘 宁静风图包与公众号排版已就绪：' + njInfo.title;
+      } else {
+        njStatus.hidden = true;
+      }
+      card.append(actions, njStatus);
       if (notice) {
         card.append(text('p', notice.message, 'today-reason'));
         if (notice.issues.length) {
@@ -296,6 +466,10 @@
       if (id !== requestId || currentView !== 'dashboard') return;
       if (!data.job || !data.job.running) {
         await load();
+        if (data.job && !data.job.error && data.job.summary_id && typeof gotoPosterPage === 'function') {
+          const hit = (snapshot && snapshot.existing || []).find(t => t.slot_key === slot);
+          if (hit && hit.has_package) gotoPosterPage(Number(data.job.summary_id), channel);
+        }
         return;
       }
       if (progress && progress.textContent !== data.job.progress) progress.textContent = data.job.progress;
@@ -316,7 +490,7 @@
     context.textContent = '正在读取今日选题…';
     loadProgress.hidden = false;
     try {
-      const data = await json('/api/ops/today?channel=' + encodeURIComponent(picker.value));
+      const [data] = await Promise.all([json('/api/ops/today?channel=' + encodeURIComponent(picker.value)), loadNjMap()]);
       if (id !== requestId || currentView !== 'dashboard') return;
       const sameTopics = snapshot && snapshot.channel === data.channel
         && JSON.stringify([snapshot.topics, snapshot.existing]) === JSON.stringify([data.topics, data.existing]);
@@ -357,7 +531,7 @@
     try {
       await json('/api/ops/today/generate', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(Object.assign({channel, slot_key: topic.slot_key, candidate_id: topic.candidate_id}, supplements)),
+        body: JSON.stringify(Object.assign({channel, slot_key: topic.slot_key, candidate_id: topic.candidate_id, auto_render: true}, supplements)),
       });
       await load();
     } catch (error) {
@@ -416,7 +590,7 @@
         try {
           await json('/api/ops/today/custom', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({channel, theme, video_ids}),
+            body: JSON.stringify({channel, theme, video_ids, auto_render: true}),
           });
           if (id !== searchId) return;
           customStatus.textContent = '已提交，进度和稿件见下方「待审与在制稿件」。';

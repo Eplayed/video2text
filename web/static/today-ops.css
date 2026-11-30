@@ -33,3 +33,9 @@
 #today-custom-results ul { margin: 10px 0; padding-left: 0; list-style: none; }
 #today-custom-results li { margin: 7px 0; }
 #today-custom-status:empty { display: none; }
+
+.today-mix-bar { margin: 0 0 12px; padding: 10px 13px; border-radius: 8px; border: 1px solid rgba(201,164,92,0.42); background: rgba(201,164,92,0.08); font-size: 13px; line-height: 1.55; color: var(--text-primary); }
+.today-tier { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+.today-tier-a { background: rgba(230,184,91,0.18); color: #e5b85b; border: 1px solid rgba(230,184,91,0.48); }
+.today-tier-b { background: rgba(120,165,195,0.15); color: #8ab8d0; border: 1px solid rgba(120,165,195,0.38); }
+.today-advice { margin: 4px 0 6px; font-size: 12.5px; color: var(--text-secondary); }

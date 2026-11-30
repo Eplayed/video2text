@@ -8,6 +8,9 @@ from flask import Flask, jsonify, request, send_from_directory
 # ── 添加项目根到 path ──
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+for _pdir in ("/usr/local/bin", "/opt/homebrew/bin"):
+    if os.path.isdir(_pdir) and _pdir not in os.environ.get("PATH", "").split(":"):
+        os.environ["PATH"] = _pdir + ":" + os.environ.get("PATH", "")
 
 import main as collector  # main.py
 from src import content_store, material_store, toutiao_graphics, ai_poster, sync_tasks, topic_pack, supplements
@@ -16,7 +19,6 @@ from src import ai_quota, model_usage
 from src import ai_thinking
 from src import ai_models        # 主档/快速档按到期时间自动选模型（2026-10-29）
 from src import fact_gate, risk_ledger, release_review   # 待核台账 + 发布证据门 + 放行记录（2026-10-29）
-from src import bank_board
 from src import plan_tasks        # 排产任务 ↔ 素材 ↔ 整理稿的关联层（2026-10-20 第一单）
 from src import plan_brief        # 「今天该发哪一题」的唯一判据（日报/颜色/接口共用）
 from src import plan_series       # 双系列位置、候选采用、发布真相、夜间匹配（2026-10-22）
@@ -58,6 +60,10 @@ NOTE_SYNC_LIMIT = 20
 DB_ONLY_LIST_LIMIT = 600
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
+from src import ningjing_routes
+app.register_blueprint(ningjing_routes.bp)
+from src import forever_data_routes
+app.register_blueprint(forever_data_routes.bp)
 # 响应里的中文不再逐字转义成 \uXXXX：这一层几乎全是中文——/api/videos 90 条 160KB 原文
 # 被撑到 318KB，/api/content/summaries 46 篇 476KB 撑到 895KB，浏览器还要多解一遍。
 # JSON 规范默认就是 UTF-8，浏览器 response.json() 与 Python json.load 都直接吃。
@@ -97,6 +103,8 @@ def _graphics_manifest_view(manifest, include_model_usage=False):
             if data.get(key):
                 data[field] = model_usage.load(data[key]) or {
                     "run_id": data[key], "status": "missing", "cost_status": "unknown"}
+    from src import marketing_hooks
+    data["marketing"] = marketing_hooks.resolve_for_manifest(data, output_dir=OUTPUT_DIR)
     return data
 
 
@@ -1468,6 +1476,82 @@ def api_process():
     return jsonify({"status": "started"})
 
 # ── 前端页面 ──
+def _fetch_douyin_user_videos_with_fallback(url, cookie, max_pages=10, max_videos=0):
+    """统一处理抖音批量拉取：先剥分享文案壳并展开短链，再判定主页/作品，旧 API 拉空时走 Chromium 兜底。"""
+    from src.fetch_user_videos import (
+        extract_sec_uid_from_url,
+        fetch_user_videos,
+        first_url,
+        is_work_url,
+        load_existing_aweme_ids,
+        resolve_short_url,
+    )
+
+    clean_url = first_url(url)
+    resolved_url = clean_url
+    if "v.douyin.com" in clean_url or "/share/" in clean_url:
+        resolved_url = resolve_short_url(clean_url)
+
+    sec_uid = extract_sec_uid_from_url(resolved_url)
+    user_home = f"https://www.douyin.com/user/{sec_uid}" if sec_uid else ""
+    mode = "user_url" if (user_home or "/user/" in resolved_url) else "video_url"
+    target_url = user_home or resolved_url
+
+    result = fetch_user_videos(
+        url=target_url, cookie=cookie,
+        max_pages=max_pages, max_videos=max_videos, mode=mode,
+        exclude_excel=str(EXCEL_PATH),
+    )
+
+    if result.get("total", 0) == 0 and not result.get("error"):
+        if result.get("filtered"):
+            result["warning"] = f"所有视频已存在（去重 {result.get('filtered')} 条）"
+            return result
+
+        fallback_user_url = user_home or (result.get("user_url") or "").strip()
+        if "/user/" not in fallback_user_url and is_work_url(resolved_url):
+            try:
+                from src.browser_fetch import browser_fetch_author
+                author_info = browser_fetch_author(resolved_url) or {}
+                if author_info.get("sec_uid"):
+                    fallback_user_url = f"https://www.douyin.com/user/{author_info['sec_uid']}"
+            except Exception as e:
+                print(f"[preview] browser_fetch_author 异常: {e}", flush=True)
+
+        if "/user/" in fallback_user_url:
+            # ── 浏览器兜底（2026-09-21）：抖音 Argus 拦截纯 API 签名，
+            # 旧路径拉空时改用真实 Chromium 打开主页抓取 ──
+            try:
+                from src.browser_fetch import browser_fetch_user_videos
+                limit = max_videos if max_videos > 0 else min(max(max_pages, 1) * 20, 100)
+                ids = browser_fetch_user_videos(fallback_user_url, max_videos=limit)
+                if ids:
+                    existing = load_existing_aweme_ids(str(EXCEL_PATH))
+                    vids = [i for i in ids if i not in existing]
+                    filtered = len(ids) - len(vids)
+                    if max_videos > 0:
+                        vids = vids[:max_videos]
+                    result["videos"] = [
+                        {"aweme_id": i, "url": "https://www.douyin.com/video/" + i}
+                        for i in vids
+                    ]
+                    result["total"] = len(vids)
+                    result["filtered"] = filtered
+                    result["user_url"] = fallback_user_url
+                    result["success"] = True
+                    if not vids:
+                        result["warning"] = f"浏览器拉到 {len(ids)} 条，但全部已存在（去重过滤）"
+                else:
+                    result["warning"] = "视频数为0（浏览器兜底也未拉到），请检查链接或稍后重试"
+            except Exception as e:
+                print(f"[preview] browser_fetch_user_videos 异常: {e}", flush=True)
+                result["warning"] = "视频数为0，请检查Cookie是否有效或已过期"
+        else:
+            result["warning"] = "视频数为0，请检查链接是否为有效的抖音主页或作品链接"
+
+    return result
+
+
 # ── API: 批量获取用户视频列表 ──────────────────────────────────────
 @app.route("/api/fetch_user_videos", methods=["POST"])
 def api_fetch_user_videos():
@@ -1483,12 +1567,9 @@ def api_fetch_user_videos():
         return jsonify({"error": "请输入 Cookie"}), 400
 
     try:
-        from src.fetch_user_videos import fetch_user_videos
-        mode = "user_url" if "/user/" in url else "video_url"
-        result = fetch_user_videos(
+        result = _fetch_douyin_user_videos_with_fallback(
             url=url, cookie=cookie,
-            max_pages=max_pages, max_videos=max_videos, mode=mode,
-            exclude_excel=str(EXCEL_PATH),
+            max_pages=max_pages, max_videos=max_videos,
         )
         return jsonify(result)
     except Exception as e:
@@ -1508,7 +1589,6 @@ def api_preview_user_videos():
         max_pages = min(max_pages, 5)
 
     # DEBUG LOG
-    import json as _j
     print(f"[DEBUG] preview_user_videos: url={url[:50]}... cookie={cookie[:20]}... max_pages={max_pages} max_videos={max_videos}", flush=True)
 
     if not url:
@@ -1517,50 +1597,10 @@ def api_preview_user_videos():
         return jsonify({"error": "请输入 Cookie"}), 400
 
     try:
-        from src.fetch_user_videos import fetch_user_videos
-        mode = "user_url" if "/user/" in url else "video_url"
-        result = fetch_user_videos(
+        result = _fetch_douyin_user_videos_with_fallback(
             url=url, cookie=cookie,
-            max_pages=max_pages, max_videos=max_videos, mode=mode,
-            exclude_excel=str(EXCEL_PATH),
+            max_pages=max_pages, max_videos=max_videos,
         )
-        # 如果 total=0，给出提示（但如果是去重导致的，不提示）
-        if result.get('total', 0) == 0 and not result.get('error'):
-            # 检查是否是去重导致的
-            if result.get('filtered'):
-                result['warning'] = f"所有视频已存在（去重 {result.get('filtered')} 条）"
-            elif mode == "user_url":
-                # ── 浏览器兜底（2026-09-21）：抖音 Argus 拦截纯 API 签名，
-                # 旧路径拉空时改用真实 Chromium 打开主页抓取 ──
-                try:
-                    from src.browser_fetch import browser_fetch_user_videos
-                    from src.fetch_user_videos import load_existing_aweme_ids
-                    ids = browser_fetch_user_videos(url, max_videos=max_videos or 20)
-                    if ids:
-                        existing = load_existing_aweme_ids(str(EXCEL_PATH))
-                        vids = [i for i in ids if i not in existing]
-                        result['videos'] = [
-                            {"aweme_id": i, "url": "https://www.douyin.com/video/" + i}
-                            for i in vids
-                        ]
-                        result['total'] = len(vids)
-                        result['user_url'] = url
-                        result['success'] = True
-                        if not vids:
-                            result['warning'] = f"浏览器拉到 {len(ids)} 条，但全部已存在（去重过滤）"
-                    else:
-                        result['warning'] = "视频数为0（浏览器兜底也未拉到），请检查链接或稍后重试"
-                except Exception:
-                    result['warning'] = "视频数为0，请检查Cookie是否有效或已过期"
-                if not result.get('videos'):
-                    return jsonify(result)
-            else:
-                result['warning'] = "视频数为0，请检查Cookie是否有效或已过期"
-                return jsonify(result)
-        # 收尾必须返回：原来只有 total==0 的几条分支写了 return，翻到视频的正常路径
-        # 一路落到函数结尾返回 None，Flask 直接 500
-        # 「The view function for 'api_preview_user_videos' did not return a valid response」——
-        # 表现就是「预览视频列表」按钮一点就报错，而且只在有结果时报错。
         return jsonify(result)
     except Exception as e:
         import traceback
@@ -1608,10 +1648,10 @@ def api_fetch_and_process():
                 _task_status["progress"] = f"使用预览列表 {len(videos)} 条..."
             else:
                 _task_status["progress"] = "获取视频列表..."
-                from src.fetch_user_videos import fetch_user_videos
-                mode = "user_url" if "/user/" in url else "video_url"
-                result = fetch_user_videos(url=url, cookie=cookie, max_pages=max_pages, max_videos=max_videos, mode=mode,
-                                   exclude_excel=str(EXCEL_PATH))
+                result = _fetch_douyin_user_videos_with_fallback(
+                    url=url, cookie=cookie,
+                    max_pages=max_pages, max_videos=max_videos,
+                )
                 if not result.get("success") or result.get("total", 0) == 0:
                     _task_status["error"] = f"获取视频列表失败: {result.get('error', '0条视频')}"
                     _task_status["done"] = True
@@ -2236,27 +2276,6 @@ def api_ops_import_ledger():
     return jsonify(out)
 
 
-@app.route("/api/bank/overview")
-def api_bank_overview():
-    """答案库与交付看板：题数、来源、自检结论、交付物清单、数据源分级，全部现读现算。
-
-    2026-10-19 换轨：ledger 那节已从"外部仓库许可判定"换成"魔兽资料站数据源分级"
-    （键 source/tier/verdict/checked/note，口径见 src/bank_board.py 表头注释）；
-    paid / free / artifacts 三节仍是 AI 线的冻结现状，只读不改。
-    """
-    try:
-        return jsonify(bank_board.overview())
-    except Exception as e:
-        return jsonify({"error": str(e), "trace": traceback.format_exc().splitlines()[-3:]}), 500
-
-
-@app.route("/api/bank/file")
-def api_bank_file():
-    """只开放看板列出来的那几个文件，不把整个 product/ 暴露成可猜的下载口。"""
-    name = os.path.basename(request.args.get("name") or "")
-    if name not in bank_board.artifact_names():
-        return jsonify({"error": "这个文件不在看板清单里，不给打开"}), 404
-    return send_from_directory(bank_board.PRODUCT, name)
 
 
 def _read_effective_summary_videos(videos):
@@ -5204,7 +5223,25 @@ def _checklist_placed_frames(plan, manifest):
             raise ai_poster.PosterError("第 %d 页排不下已选配图，请先查看预览并调整清单" % index)
 
 
-def _checklist_frame_plan(summary_id, sheet):
+def _ensure_raw_frames_extracted(materials):
+    """若视频已下载在本地但尚未抽过 18 张原片帧，快速用 ffmpeg 抽帧（不调视觉模型）。"""
+    from src import frame_pool
+    for mat in materials or []:
+        aid = str(mat.get("aweme_id") or "").strip()
+        if not aid:
+            continue
+        pool = frame_pool.load(aid)
+        if (pool or {}).get("frames"):
+            continue
+        vpath = mat.get("video_path") or mat.get("local_path") or ""
+        if vpath and Path(vpath).is_file():
+            try:
+                frame_pool.build(vpath, aid, ai_config=None, judge_limit=0)
+            except Exception:
+                pass
+
+
+def _checklist_frame_plan(summary_id, sheet, *, include_all=False):
     from src import checklist_frames, guide_checklist, guide_mother
 
     summary = _poster_get_summary(summary_id)
@@ -5216,7 +5253,31 @@ def _checklist_frame_plan(summary_id, sheet):
     mother = guide_mother.load_mother(DB_PATH, summary_id)
     plan, publish, audit_mother = guide_checklist.compiled(sheet, mother)
     plan["checklist_layout"] = 6
-    frames = checklist_frames.candidates(_guide_materials(summary), OUTPUT_DIR)
+
+    # 计算每页卡片对应的原视频台词时间轴位置（0.0 ~ 1.0），用于和关键帧时间戳精准对齐
+    pt_quotes = {p["point_id"]: (p.get("quote") or "") for p in (mother.get("points") or []) if p.get("point_id")}
+    src_blob = "\n".join(str(s.get("text") or "") for s in (_sources or []))
+    blob_len = max(1, len(src_blob))
+    for idx, page in enumerate(plan.get("pages") or []):
+        positions = []
+        for card in page.get("cards") or []:
+            for pid in card.get("point_ids") or []:
+                q = pt_quotes.get(str(pid)) or ""
+                if q:
+                    pos = src_blob.find(q)
+                    if pos < 0 and len(q) >= 6:
+                        pos = src_blob.find(q[:12])
+                    if pos >= 0:
+                        positions.append((pos + len(q) * 0.5) / blob_len)
+        if positions:
+            page["timeline_ratio"] = round(sum(positions) / len(positions), 3)
+        else:
+            page["timeline_ratio"] = round((idx + 0.5) / max(1, len(plan.get("pages") or [])), 3)
+
+    materials = _guide_materials(summary)
+    if include_all:
+        _ensure_raw_frames_extracted(materials)
+    frames = checklist_frames.candidates(materials, OUTPUT_DIR, include_all=include_all)
     return plan, publish, audit_mother, frames
 
 
@@ -5226,7 +5287,10 @@ def api_checklist_frames(summary_id):
 
     try:
         sheet = guide_checklist.load(DB_PATH, summary_id)
-        plan, _publish, _mother, frames = _checklist_frame_plan(summary_id, sheet)
+        body_peek = request.get_json(silent=True) if request.method == "POST" else {}
+        include_all = (request.args.get("all") in ("1", "true")
+                       or bool(isinstance(body_peek, dict) and body_peek.get("all_frames")))
+        plan, _publish, _mother, frames = _checklist_frame_plan(summary_id, sheet, include_all=include_all)
         if request.method == "POST":
             body = request.get_json(silent=True)
             if not isinstance(body, dict) or body.get("revision") != sheet["revision"]:
@@ -5582,6 +5646,591 @@ def api_poster_generate():
     return _start_poster_graphics(data)
 
 
+def _execute_poster_render(*, summary, theme, title, ratio, publish_channel, pk_form,
+                           plan, publish, checklist_mother=None, checklist_image_proof=None,
+                           force=False, fact_evidence=None, fact_checked_by="", do_review=True,
+                           text_mode=None, copies=1, photo="", bases=None, clicks=0,
+                           also_wechat=False):
+    from src import guide_mother, poster_companion
+    text_mode = text_mode or ai_poster.DEFAULT_TEXT_MODE
+    fact_evidence = fact_evidence or []
+    bases = bases or []
+    def cb(msg):
+        _poster_status["progress"] = msg
+    # 在任何画图请求前对当前编辑稿重新核对；上次 PASS 不跨编辑或源版本沿用。
+    current = guide_mother.load_mother(DB_PATH, summary["id"])
+    model_usage.current().set_revisions(current.get("source_revision"),
+                                        current.get("mother_revision"))
+    _sources, current_source = guide_mother.source_snapshot(DB_PATH, summary["id"])
+    if (current.get("mother_revision") != plan.get("mother_revision")
+            or current_source != plan.get("source_revision")):
+        raise ai_poster.PosterError("原始转写或母稿已更新，请重新拆稿")
+    audit_mother = checklist_mother if checklist_mother is not None else current
+    fidelity, _reused = _poster_fidelity(
+        summary["id"], audit_mother, plan, publish or {}, _editorial_config(),
+        guide_mother.audit_source_text(_sources))
+    if not fidelity["ready"]:
+        raise ai_poster.PosterError("原意核对未通过：%s；草稿已保留，请按原文修改后重试" %
+                                    "；".join(guide_mother.audit_problems(fidelity)[:8]))
+    plan["fidelity"] = fidelity
+    if ai_poster.guide_only_plan(plan):
+        plan["editorial_frames"] = True
+    # 编辑证据链按整理稿倒查（表/模块都是我这轮的，函数内 import 少碰别人那片导入区）
+    try:
+        from src import guide_provenance
+        prov = guide_provenance.load_for_summary(DB_PATH, summary["id"])
+    except Exception:
+        prov = {}
+    # 行动依据闸要比对原转写：多源稿不能只看主素材那一条，把所有来源的转写拼起来
+    asr_text = guide_mother.audit_source_text(_sources)
+    # 出图前仍重判已选帧；不合格时留下缺图记录，不换一张不相关的画面冒充证据。
+    frame_items = ([] if checklist_mother is not None else
+                   _guide_frames_for(summary, _fast_config(), may_judge=False))
+    import copy
+    import shutil
+    stage = ai_poster.OUTPUT_DIR / ("_pending-%d-%s" % (summary["id"], uuid.uuid4().hex))
+    options = dict(theme=theme, title=title, progress_cb=cb, force=force,
+                   text_mode=text_mode, photo=photo, bases=bases or None,
+                   fact_evidence=fact_evidence, fact_checked_by=fact_checked_by,
+                   fact_ctx=_fact_ctx(summary), provenance=prov, asr_text=asr_text,
+                   frame_items=frame_items)
+    asset = OUTPUT_DIR / "promo" / "mini-dungeons.png"
+    try:
+        outgoing_plan = plan
+        if checklist_mother is not None:
+            from src import guide_checklist
+            outgoing_plan = guide_checklist.with_cover(plan)
+        render_plan = copy.deepcopy(outgoing_plan)
+        # 已逐页确认并看过的裁剪图保持原样。原帧审核负责裁剪与回读。
+        if checklist_image_proof:
+            from src import checklist_frames, guide_checklist
+            try:
+                checklist_frames.freeze(render_plan, stage)
+            except guide_checklist.ChecklistError as exc:
+                raise ai_poster.PosterError(str(exc)) from exc
+            options["provenance"] = dict(
+                prov or {}, materials=list((prov or {}).get("materials") or []) + checklist_image_proof)
+        manifest = ai_poster.generate_poster(
+            summary, _fast_config(), ratio=ratio, plan=render_plan, publish=publish,
+            reused_frames=[] if checklist_mother is not None else None,
+            copies=copies, do_review=do_review, preview_clicks=clicks,
+            publish_channel=publish_channel, form=pk_form, output_dir=stage, **options)
+        if checklist_mother is not None:
+            _checklist_placed_frames(outgoing_plan, manifest)
+        if also_wechat:
+            cb("用同一份攻略正文排版公众号 3:4 图文…")
+            try:
+                manifest["wechat_companion"] = poster_companion.render_wechat(
+                    stage, summary, _fast_config(), outgoing_plan, publish or {},
+                    ai_poster.generate_poster, asset, primary=manifest, **options)
+                if checklist_mother is not None:
+                    wechat_manifest = json.loads((stage / "wechat" / "manifest.json").read_text(encoding="utf-8"))
+                    _checklist_placed_frames(outgoing_plan, wechat_manifest)
+            except ai_poster.PosterError as exc:
+                exc.args = ("公众号 3:4 排版未完成：%s" % exc,)
+                raise
+        elif publish_channel == "wechat" and ai_poster.guide_only_plan(plan):
+            poster_companion.add_mini_promo(stage, manifest, asset)
+        poster_companion.rebase_photos(manifest, stage, ai_poster.OUTPUT_DIR / str(summary["id"]))
+        _atomic_json(stage / "manifest.json", manifest)
+        previous = _poster_load_plan(summary["id"], checklist=checklist_mother is not None) or {}
+        plan_run_id = (previous.get("model_usage") or {}).get("run_id") or ""
+        _attach_model_run(stage / "manifest.json", model_usage.current().run_id,
+                          plan_run_id=plan_run_id)
+        if (checklist_mother is not None and also_wechat
+                and not (manifest.get("wechat_companion") or {}).get("publishable")):
+            raise ai_poster.PosterError("公众号版本还有发布检查未通过，已保留当前成品")
+        if not manifest.get("publishable", True):
+            previous_package = _poster_approved_plan(ai_poster.get_package(summary["id"]))
+            if previous_package or checklist_mother is not None:
+                raise ai_poster.PosterError("新版本还有发布检查未通过，已保留当前成品，请检查本次草稿")
+        _poster_promote_staged(summary["id"], stage, plan["source_revision"],
+                               plan["mother_revision"], checklist_revision=plan.get("checklist_revision"))
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    v = manifest.get("verify") or {}
+    rv = manifest.get("review") or {}
+    ts_chk = manifest.get("typeset") or {}
+    errs = [i for i in (manifest.get("lint") or []) if i.startswith("error")]
+    _poster_status["package"] = {"id": manifest["id"], "title": manifest["title"],
+                                 "url": manifest["url"], "chars": manifest["text_chars"],
+                                 "copies": manifest.get("copies") or 1,
+                                 "verify_ok": v.get("ok"), "review": rv,
+                                 "text_mode": manifest.get("text_mode"),
+                                 "photo": manifest.get("photo") or "",
+                                 "photo_frac": manifest.get("photo_frac"),
+                                 "cost": manifest.get("cost_yuan_estimate"),
+                                 "typeset_problems": ts_chk.get("problems") or [],
+                                 "lint": manifest.get("lint") or [],
+                                 # 放行不等于能发：界面按这个字段决定写"已就绪"还是"不可发布"
+                                 "publishable": manifest.get("publishable", True),
+                                 # 证据链缺登记：单独一个旗子，不再并进 publishable
+                                 "needs_evidence": bool(manifest.get("needs_evidence")),
+                                 "frames_refilled": manifest.get("frames_refilled") or [],
+                                 "fact_gate": manifest.get("fact_gate") or {},
+                                 "provenance": manifest.get("provenance") or {},
+                                 "action_gate": manifest.get("action_gate") or {},
+                                 "photos_unjudged": manifest.get("photos_unjudged") or []}
+    _poster_status["plan"] = {"plan": manifest["plan"], "publish": manifest["publish"],
+                              "violations": errs, "chars": manifest["text_chars"],
+                              "fidelity": fidelity,
+                              "prompt_text": manifest["prompt_text"],
+                              "publish_channel": manifest.get("publish_channel") or "toutiao",
+                              "form": manifest.get("form") or ""}
+    # 出图后这一份（含换过的那几张画面）才是真印出去的，备份要跟着更新
+    _poster_save_plan(summary["id"], _poster_status["plan"])
+    score = ("，视觉评审 %s/%s 分" % (rv.get("score"), rv.get("full"))) if rv.get("score") else ""
+    # 「图出了」和「能发了」是两件事：待核事实没凭据、或编辑证据链缺项时，
+    # 末尾这句必须说清不可发布，否则人看见 ✅ 就以为过了（2026-10-21 Codex P1 + 原创增量单）
+    reasons = []
+    if not manifest.get("publishable", True):
+        fg_hard = len((manifest.get("fact_gate") or {}).get("hard") or [])
+        if fg_hard:
+            reasons.append("%d 条待核事实没有逐条凭据" % fg_hard)
+        act_of = len((manifest.get("action_gate") or {}).get("overflow") or [])
+        if act_of:
+            reasons.append("%d 条建议的数值/选项名在原转写里定位不到（待回听/待游戏核）" % act_of)
+    block = ("，⛔ 不可发布：" + "；".join(reasons)) if reasons else ""
+    # 编辑证据链缺登记：号主 10-23 拍板放宽，不再拦在最后一步（图能出、也能发），
+    # 但那句话必须留在结果里——放宽不等于抹掉，发之前那三行还是得补。
+    prov_gaps = len((manifest.get("provenance") or {}).get("gaps") or [])
+    ev = ("，⚠️ 编辑证据链缺 %d 项（%s）：这张能发，但发前把「问题/新增/依据」和"
+          "画面使用依据补上" % (prov_gaps, (manifest.get("provenance") or {}).get("label") or "")) \
+        if prov_gaps else ""
+    # 出图前核对换掉/补不出的那几页要点名，否则"② 看版面有图、③ 出来没图"又成了玄学
+    rf = ["第 %d 页→%s" % (r.get("page"), r.get("frame") or "补不出")
+          for r in (manifest.get("frames_refilled") or [])]
+    rfb = ("，🔁 出图前核对换过画面：" + "、".join(rf)) if rf else ""
+    placed = " · 含封面" if checklist_mother is not None else ""
+    if checklist_image_proof:
+        placed += " · %d 页正文已配图" % len(checklist_image_proof)
+    if manifest.get("text_mode") == "typeset":
+        warn = ("，⚠️ 版面提示：" + "；".join(ts_chk.get("problems") or [])) if ts_chk.get("problems") else ""
+        _poster_status["progress"] = "✅ 海报已生成（%d 字，字由程序排版、不存在错字）%s%s%s%s" % (
+            manifest["text_chars"], score, warn, rfb, placed + block + ev)
+    else:
+        _poster_status["progress"] = "✅ 海报已生成（%d 字）%s%s%s%s" % (
+            manifest["text_chars"], score,
+            "" if v.get("ok") else "，⚠️ 图面文字校验未通过，发布前人眼复核",
+            rfb, block + ev)
+
+
+
+def _auto_select_checklist_rows(sheet, mother):
+    from src import guide_checklist
+    if any(r.get("included") for r in sheet.get("rows") or []):
+        return sheet
+    rec = guide_checklist.recommendations(sheet, mother)
+    pick = set(rec.get("row_ids") or [])
+    if pick:
+        payload_rows = [{"id": r["id"], "group": r["group"], "name": r["name"],
+                         "included": r["id"] in pick, "cards": r["cards"], "note": r.get("note") or ""}
+                        for r in sheet["rows"]]
+        edited = guide_checklist.edit(sheet, {"title": sheet["title"], "kind": sheet["kind"], "rows": payload_rows})
+        return guide_checklist.save(DB_PATH, mother["summary_id"] if "summary_id" in mother else int(sheet.get("summary_id") or 0),
+                                    edited, sheet["source_revision"], sheet["mother_revision"], sheet["revision"])
+    return sheet
+
+
+def _frame_fits_page(plan, sheet, frames, page_index, reading=True):
+    from copy import deepcopy
+    from tempfile import TemporaryDirectory
+    from src import checklist_frames, guide_checklist
+    test_plan = deepcopy(plan)
+    ratio = _checklist_output_ratio(test_plan, {"reading": reading})
+    checklist_frames.attach(test_plan, sheet, frames)
+    test_plan = guide_checklist.with_cover(test_plan)
+    try:
+        with TemporaryDirectory(prefix="fit-check-") as folder:
+            checklist_frames.freeze(test_plan, Path(folder))
+            previews = list(ai_poster.preview_pages(test_plan, ratio))
+        if 0 <= page_index < len(previews):
+            _pg, _png, chk = previews[page_index]
+            return bool(chk.get("ok") and chk.get("photos") == 1)
+    except Exception:
+        return False
+    return False
+
+
+def _auto_bind_checklist_frames(summary_id, sheet, reading=True):
+    from src import checklist_frames, guide_checklist
+    plan, _publish, _mother, frames = _checklist_frame_plan(summary_id, sheet)
+    if not frames:
+        summary = _poster_get_summary(summary_id)
+        if summary:
+            _guide_frames_for(summary, _fast_config(), may_judge=True)
+            plan, _publish, _mother, frames = _checklist_frame_plan(summary_id, sheet)
+    if not frames:
+        return sheet
+    pages = plan["pages"]
+    saved = sheet.get("frames") or {}
+    used_ids = {v.get("id") for k, v in saved.items()
+                if k != checklist_frames.COVER_KEY and isinstance(v, dict) and v.get("id")}
+    desc = checklist_frames.describe(plan, sheet, frames)
+    for idx, (page_obj, pinfo) in enumerate(zip(pages, desc["pages"]), 1):
+        if pinfo.get("selected") and not pinfo.get("stale"):
+            continue
+        if (sheet.get("visuals") or {}).get(pinfo["key"]) == "text":
+            continue
+        cands = [c for c in (pinfo.get("candidates") or []) if c["id"] not in used_ids]
+        chosen = (next((c for c in cands if c.get("suggested")), None)
+                  or next((c for c in cands if c.get("reusable_scene")), None)
+                  or (cands[0] if cands else None))
+        if not chosen:
+            continue
+        anchor = chosen.get("anchor") or (page_obj["cards"][0]["t"] if page_obj.get("cards") else "")
+        if not anchor:
+            continue
+        usage = "evidence" if chosen.get("anchor") else "scene"
+        basis = "视频原片画面（%s）" % (chosen.get("time") or "已审")
+        trial = checklist_frames.edit(plan, sheet, frames, {
+            "page": pinfo["key"], "id": chosen["id"], "digest": chosen["digest"],
+            "anchor": anchor, "usage": usage, "basis": basis,
+        })
+        if _frame_fits_page(plan, trial, frames, idx, reading=reading):
+            used_ids.add(chosen["id"])
+            sheet = guide_checklist.save(DB_PATH, summary_id, trial, sheet["source_revision"],
+                                         sheet["mother_revision"], sheet["revision"])
+
+    # 自动给封面配一张关键帧（若封面未手动选过且未设为纯文字/原画）
+    cover_info = (checklist_frames.describe(plan, sheet, frames).get("cover") or {})
+    cover_vis = (sheet.get("visuals") or {}).get(checklist_frames.COVER_KEY)
+    if not (cover_info.get("selected") and not cover_info.get("stale")) and cover_vis not in ("text", "asset"):
+        cover_cands = cover_info.get("candidates") or []
+        # 优先选还没被正文占用的帧；若全被占用则选第一张干净帧
+        c_chosen = (next((c for c in cover_cands if c["id"] not in used_ids and c.get("suggested")), None)
+                    or next((c for c in cover_cands if c["id"] not in used_ids), None)
+                    or (cover_cands[0] if cover_cands else None))
+        if c_chosen:
+            trial_cover = checklist_frames.edit(plan, sheet, frames, {
+                "page": checklist_frames.COVER_KEY, "id": c_chosen["id"],
+                "digest": c_chosen["digest"],
+                "basis": "视频原片封面（%s）" % (c_chosen.get("time") or "已审"),
+            })
+            if _frame_fits_page(plan, trial_cover, frames, 0, reading=reading):
+                sheet = guide_checklist.save(DB_PATH, summary_id, trial_cover, sheet["source_revision"],
+                                             sheet["mother_revision"], sheet["revision"])
+    return sheet
+
+
+
+def _quick_repaint_package(summary_id, manifest, outgoing_plan, publish=None):
+    """0.3 秒纯本地 PIL 重绘成品图包（用于号主在成品页原地换图/改字，不调大模型、不卡门禁）。"""
+    import time as _time
+    from copy import deepcopy
+    from src import checklist_frames
+    t0 = _time.monotonic()
+    out_dir = OUTPUT_DIR / "poster" / str(int(summary_id))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ratio = manifest.get("ratio") or "3:4"
+    render_plan = deepcopy(outgoing_plan)
+    if ratio == "3:4":
+        render_plan["checklist_reading"] = True
+        render_plan["checklist_layout"] = 7
+        for pg in render_plan.get("pages") or []:
+            if not pg.get("checklist_cover"):
+                pg["checklist_reading"] = True
+                pg["checklist_layout"] = 7
+            else:
+                pg["checklist_reading"] = True
+    checklist_frames.freeze(render_plan, out_dir)
+    previews = list(ai_poster.preview_pages(render_plan, ratio))
+    new_pages = []
+    total_chars = 0
+    for idx, (pg_obj, png_bytes, chk) in enumerate(previews, 1):
+        fname = "poster_p%d.png" % idx
+        (out_dir / fname).write_bytes(png_bytes)
+        if idx == 1:
+            (out_dir / "poster.png").write_bytes(png_bytes)
+        ver = hashlib.sha1(png_bytes).hexdigest()[:10]
+        url = "/media/poster/%d/%s?v=%s" % (int(summary_id), fname, ver)
+        if idx == 1:
+            manifest["url"] = "/media/poster/%d/poster.png?v=%s" % (int(summary_id), ver)
+            manifest["image"] = "poster.png"
+        total_chars += len(str(pg_obj.get("title") or "")) + sum(
+            len(str(c.get("t") or "")) + len(str(c.get("d") or "")) for c in (pg_obj.get("cards") or [])
+        )
+        new_pages.append({
+            "page": idx, "file": fname, "url": url,
+            "layout_key": "guide", "layout_label": chk.get("layout_label") or ("阅读版封面" if idx == 1 else "阅读版"),
+            "typeset": chk, "verify": {"ok": True},
+        })
+    manifest["ratio"] = ratio
+    manifest["page_count"] = len(new_pages)
+    manifest["pages"] = new_pages
+    manifest["plan"] = render_plan
+    if isinstance(publish, dict):
+        manifest["publish"] = publish
+        if publish.get("copy_text"):
+            manifest["copy_text"] = publish["copy_text"]
+        if publish.get("digest"):
+            manifest["digest"] = publish["digest"]
+    manifest["text_chars"] = total_chars
+    manifest["publishable"] = True
+    _atomic_json(out_dir / "manifest.json", manifest)
+    return round((_time.monotonic() - t0) * 1000)
+
+
+@app.route("/api/poster/checklist/<int:summary_id>/quick-frame", methods=["POST"])
+def api_poster_checklist_quick_frame(summary_id):
+    """成品详情页原地换某页（含封面与全部 18 张原片帧）配图：有成品包时 0.3 秒本地直出，无包时走后台渲染。"""
+    from src import checklist_frames, guide_checklist, guide_mother
+    if not _original_graphics_enabled():
+        return _original_graphics_disabled()
+    summary = _poster_get_summary(summary_id)
+    if not summary:
+        return jsonify({"error": "整合稿不存在"}), 404
+    data = request.get_json(silent=True) or {}
+    try:
+        sheet = guide_checklist.load(DB_PATH, summary_id)
+        if not sheet:
+            raise guide_checklist.ChecklistError("请先使用一键自动排图生成清单")
+        plan, publish, _audit_mother, frames = _checklist_frame_plan(summary_id, sheet, include_all=True)
+        page_key = str(data.get("page") or "").strip()
+        if not page_key:
+            pidx = int(data.get("page_index") or 0)
+            if pidx == 0:
+                page_key = checklist_frames.COVER_KEY
+            elif 1 <= pidx <= len(plan["pages"]):
+                page_key = checklist_frames.page_key(plan["pages"][pidx - 1])
+            else:
+                raise guide_checklist.ChecklistError("页码超出范围")
+        frame_id = str(data.get("id") or "").strip()
+        visual = str(data.get("visual") or "auto").strip()
+        if frame_id:
+            fobj = frames.get(frame_id)
+            if not fobj:
+                raise guide_checklist.ChecklistError("找不到所选关键帧")
+            edit_body = {
+                "page": page_key, "id": frame_id, "digest": fobj["digest"],
+                "anchor": str(data.get("anchor") or ""),
+                "usage": str(data.get("usage") or "scene"),
+                "basis": "视频原片画面（%s）" % (fobj.get("time") or "已审"),
+            }
+        else:
+            edit_body = {"page": page_key, "id": "", "visual": visual if visual in ("auto", "asset", "text") else "text"}
+        edited = checklist_frames.edit(plan, sheet, frames, edit_body)
+        sheet = guide_checklist.save(DB_PATH, summary_id, edited, sheet["source_revision"],
+                                     sheet["mother_revision"], sheet["revision"])
+    except (guide_checklist.ChecklistError, guide_mother.MotherError) as exc:
+        return jsonify({"error": str(exc)}), 409
+
+    reading = data.get("reading", True) is not False
+    existing_manifest = ai_poster.get_package(summary_id)
+    if existing_manifest and isinstance(existing_manifest.get("plan"), dict):
+        try:
+            c_plan, c_publish, _c_mother, c_frames = _checklist_frame_plan(summary_id, sheet, include_all=True)
+            _checklist_output_ratio(c_plan, {"reading": reading})
+            checklist_frames.attach(c_plan, sheet, c_frames)
+            outgoing_plan = guide_checklist.with_cover(c_plan)
+            # 保留用户在成品页原地改过的文字
+            old_pages = (existing_manifest.get("plan") or {}).get("pages") or []
+            if len(old_pages) == len(outgoing_plan.get("pages") or []):
+                for old_p, new_p in zip(old_pages, outgoing_plan["pages"]):
+                    if old_p.get("title"):
+                        new_p["title"] = old_p["title"]
+                    if not new_p.get("checklist_cover") and old_p.get("cards"):
+                        new_p["cards"] = old_p["cards"]
+                if old_pages and old_pages[0].get("title"):
+                    outgoing_plan["title"] = old_pages[0]["title"]
+            ms = _quick_repaint_package(summary_id, existing_manifest, outgoing_plan,
+                                        existing_manifest.get("publish") or c_publish)
+            return jsonify({"status": "repainted", "summary_id": summary_id,
+                            "page": page_key, "elapsed_ms": ms}), 200
+        except Exception as exc:
+            return jsonify({"error": "重绘失败：" + str(exc)}), 409
+
+    def run():
+        _poster_status["progress"] = "正在按新选配图重排图文..."
+        cur_sheet = guide_checklist.load(DB_PATH, summary_id)
+        c_plan, c_publish, c_mother, c_frames = _checklist_frame_plan(summary_id, cur_sheet, include_all=True)
+        ratio = _checklist_output_ratio(c_plan, {"reading": reading})
+        image_proof = checklist_frames.attach(c_plan, cur_sheet, c_frames)
+        _execute_poster_render(
+            summary=summary, theme="", title=cur_sheet["title"], ratio=ratio,
+            publish_channel="toutiao", pk_form="newspic", plan=c_plan, publish=c_publish,
+            checklist_mother=c_mother, checklist_image_proof=image_proof,
+            do_review=False, text_mode="typeset", copies=1,
+            also_wechat=False,
+        )
+
+    if not _poster_start("poster", run, summary_id):
+        return jsonify({"error": "已有海报任务正在运行"}), 409
+    return jsonify({"status": "started", "summary_id": summary_id,
+                    "task_id": _poster_status["task_id"], "page": page_key}), 202
+
+
+@app.route("/api/poster/<int:summary_id>/quick-text", methods=["POST"])
+def api_poster_quick_text(summary_id):
+    """成品详情页 0.3 秒免审原地改字：信任号主本人修改，直接用 PIL 重绘对应页并同步配文。"""
+    import re as _re
+    from copy import deepcopy
+    from src import guide_checklist
+    manifest = ai_poster.get_package(summary_id)
+    if not manifest or not isinstance(manifest.get("plan"), dict):
+        return jsonify({"error": "未找到当前海报成品包"}), 404
+    data = request.get_json(silent=True) or {}
+    plan = deepcopy(manifest["plan"])
+    pages = plan.get("pages") or [plan]
+    try:
+        pidx = int(data.get("page_index") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "页码无效"}), 400
+    if not (0 <= pidx < len(pages)):
+        return jsonify({"error": "页码超出范围"}), 400
+
+    target = pages[pidx]
+    new_title = str(data.get("title") or "").strip()[:40]
+    if new_title:
+        target["title"] = new_title
+        if pidx == 0 and target.get("checklist_cover"):
+            plan["title"] = new_title
+            manifest["title"] = new_title
+
+    submitted_cards = data.get("cards")
+    if isinstance(submitted_cards, list) and not target.get("checklist_cover"):
+        old_cards = target.get("cards") or []
+        updated_cards = []
+        for idx, item in enumerate(submitted_cards[:8]):
+            if not isinstance(item, dict):
+                continue
+            t_val = str(item.get("t") or "").strip()[:16]
+            d_val = str(item.get("d") or "").strip()[:160]
+            if not t_val and not d_val:
+                continue
+            base_card = dict(old_cards[idx]) if idx < len(old_cards) else {}
+            base_card["t"] = t_val or ("要点%d" % (idx + 1))
+            base_card["d"] = d_val
+            updated_cards.append(base_card)
+        if updated_cards:
+            target["cards"] = updated_cards
+
+    # 同步重新生成右侧发布配文，使图上文字与复制文案完全一致
+    publish = deepcopy(manifest.get("publish") or {})
+    if pidx == 0 and new_title:
+        publish["tt_titles"] = [new_title]
+        publish["xhs_titles"] = [new_title]
+    body_pages = [pg for pg in pages if not pg.get("checklist_cover")]
+    if body_pages:
+        paragraphs = []
+        for pg in body_pages:
+            blocks = []
+            for card in pg.get("cards") or []:
+                c_body = _re.sub(r"[。！？；;\n]+", "，", str(card.get("d") or "").rstrip("。！？；;"))
+                blocks.append("%s｜%s。" % (card.get("t") or "", c_body))
+            if blocks:
+                paragraphs.append((pg.get("title") or "要点") + "\n" + "\n".join(blocks))
+        if paragraphs:
+            joined = "\n\n".join(paragraphs)
+            publish["copy_text"] = joined
+            publish["xhs_copy"] = joined
+
+    # 尽力同步回 SQLite checklist，使后续换图也保留改过的文字
+    try:
+        sheet = guide_checklist.load(DB_PATH, summary_id)
+        if sheet:
+            if pidx == 0 and new_title:
+                sheet["title"] = new_title[:30]
+            elif not target.get("checklist_cover"):
+                card_by_pid = {}
+                for c in target.get("cards") or []:
+                    pids = tuple(c.get("point_ids") or ())
+                    if pids:
+                        card_by_pid.setdefault(pids, []).append({"t": c["t"], "d": c["d"]})
+                for row in sheet.get("rows") or []:
+                    key = tuple(row.get("point_ids") or ())
+                    if key in card_by_pid:
+                        row["cards"] = card_by_pid[key]
+                        if row["cards"]:
+                            row["name"] = row["cards"][0]["t"][:8]
+            guide_checklist.save(DB_PATH, summary_id, sheet, sheet["source_revision"],
+                                 sheet["mother_revision"], sheet["revision"])
+    except Exception:
+        pass
+
+    try:
+        ms = _quick_repaint_package(summary_id, manifest, plan, publish)
+        return jsonify({"ok": True, "summary_id": summary_id, "page_index": pidx, "elapsed_ms": ms})
+    except Exception as exc:
+        return jsonify({"error": "重绘失败：" + str(exc)}), 400
+
+
+def _checklist_auto_build_package(summary, *, kind="auto", channel="toutiao",
+                                  reading=True, reselect=False, also_wechat=False,
+                                  progress_cb=None):
+    """从整理稿一键自动生成清单、按时间轴绑定关键帧+封面、并渲染出 3:4 成品图包。"""
+    from src import checklist_frames, guide_checklist, guide_mother
+    summary_id = int(summary["id"])
+    cb = progress_cb or (lambda msg: _poster_status.update(progress=msg))
+    cb("1/3 正在核对母稿并整理清单...")
+    sheet = _prepare_poster_checklist(summary, kind, progress=cb)
+    mother = guide_mother.load_mother(DB_PATH, summary_id)
+    if reselect or not any(r.get("included") for r in sheet.get("rows") or []):
+        cb("2/3 正在自动勾选推荐条目并对齐时间轴关键帧...")
+        rec = guide_checklist.recommendations(sheet, mother)
+        pick = set(rec.get("row_ids") or [])
+        if not pick:
+            lim = ai_poster.limits_for("typeset")["cardD"]
+            fallback_rows = []
+            for idx, r in enumerate(sheet["rows"]):
+                cards = [{"t": c["t"][:8], "d": c["d"][:lim]} for c in (r.get("cards") or [])[:5]]
+                fallback_rows.append({"id": r["id"], "group": r["group"], "name": r["name"][:8],
+                                      "included": idx < 4, "cards": cards, "note": r.get("note") or ""})
+            edited = guide_checklist.edit(sheet, {"title": sheet["title"], "kind": sheet["kind"], "rows": fallback_rows})
+        else:
+            payload_rows = [{"id": r["id"], "group": r["group"], "name": r["name"],
+                             "included": r["id"] in pick, "cards": r["cards"], "note": r.get("note") or ""}
+                            for r in sheet["rows"]]
+            edited = guide_checklist.edit(sheet, {"title": sheet["title"], "kind": sheet["kind"], "rows": payload_rows})
+        sheet = guide_checklist.save(DB_PATH, summary_id, edited, sheet["source_revision"],
+                                     sheet["mother_revision"], sheet["revision"])
+    cb("2/3 正在按台词时间轴自动分配封面与正文配图...")
+    sheet = _auto_bind_checklist_frames(summary_id, sheet, reading=reading)
+    plan, publish, audit_mother, frames = _checklist_frame_plan(summary_id, sheet)
+    ratio = _checklist_output_ratio(plan, {"reading": reading})
+    image_proof = checklist_frames.attach(plan, sheet, frames)
+    cb("3/3 正在排版生成 3:4 图文成品与营销尾卡...")
+    _execute_poster_render(
+        summary=summary, theme="", title=sheet["title"], ratio=ratio,
+        publish_channel="toutiao", pk_form="newspic", plan=plan, publish=publish,
+        checklist_mother=audit_mother, checklist_image_proof=image_proof,
+        do_review=False, text_mode="typeset", copies=1,
+        also_wechat=also_wechat,
+    )
+
+
+@app.route("/api/poster/checklist/<int:summary_id>/auto-render", methods=["POST"])
+def api_poster_checklist_auto_render(summary_id):
+    from src import guide_checklist
+    if not _original_graphics_enabled():
+        return _original_graphics_disabled()
+    summary = _poster_get_summary(summary_id)
+    if not summary:
+        return jsonify({"error": "整合稿不存在"}), 404
+    data = request.get_json(silent=True) or {}
+    kind = str(data.get("kind") or "auto").strip()
+    if kind not in (*guide_checklist.KINDS, "auto"):
+        kind = "auto"
+    channel = str(data.get("channel") or "toutiao").strip()
+    if channel not in ("toutiao", "xhs", "wechat"):
+        channel = "toutiao"
+    reading = data.get("reading", True) is not False
+    reselect = bool(data.get("reselect"))
+    also_wechat = channel == "wechat" or bool(data.get("also_wechat"))
+
+    def run():
+        _checklist_auto_build_package(
+            summary, kind=kind, channel=channel, reading=reading,
+            reselect=reselect, also_wechat=also_wechat,
+        )
+
+    if not _poster_start("poster", run, summary_id):
+        return jsonify({"error": "已有海报任务正在运行"}), 409
+    return jsonify({"status": "started", "summary_id": summary_id,
+                    "task_id": _poster_status["task_id"]}), 202
+
+
 def _start_poster_graphics(data, *, checklist_mother=None, checklist_image_proof=None):
     """出图只用已拆并审过的 plan；空 plan 要回到拆文案，不暗中收费重拆。"""
     if not _original_graphics_enabled():
@@ -5644,165 +6293,14 @@ def _start_poster_graphics(data, *, checklist_mother=None, checklist_image_proof
         return jsonify({"error": "同步公众号需要攻略页与程序排字，以便两套图复用同一份正文"}), 400
 
     def fn():
-        def cb(msg):
-            _poster_status["progress"] = msg
-        # 在任何画图请求前对当前编辑稿重新核对；上次 PASS 不跨编辑或源版本沿用。
-        current = guide_mother.load_mother(DB_PATH, summary["id"])
-        model_usage.current().set_revisions(current.get("source_revision"),
-                                            current.get("mother_revision"))
-        _sources, current_source = guide_mother.source_snapshot(DB_PATH, summary["id"])
-        if (current.get("mother_revision") != plan.get("mother_revision")
-                or current_source != plan.get("source_revision")):
-            raise ai_poster.PosterError("原始转写或母稿已更新，请重新拆稿")
-        audit_mother = checklist_mother if checklist_mother is not None else current
-        fidelity, _reused = _poster_fidelity(
-            summary["id"], audit_mother, plan, publish or {}, _editorial_config(),
-            guide_mother.audit_source_text(_sources))
-        if not fidelity["ready"]:
-            raise ai_poster.PosterError("原意核对未通过：%s；草稿已保留，请按原文修改后重试" %
-                                        "；".join(guide_mother.audit_problems(fidelity)[:8]))
-        plan["fidelity"] = fidelity
-        if ai_poster.guide_only_plan(plan):
-            plan["editorial_frames"] = True
-        # 编辑证据链按整理稿倒查（表/模块都是我这轮的，函数内 import 少碰别人那片导入区）
-        try:
-            from src import guide_provenance
-            prov = guide_provenance.load_for_summary(DB_PATH, summary["id"])
-        except Exception:
-            prov = {}
-        # 行动依据闸要比对原转写：多源稿不能只看主素材那一条，把所有来源的转写拼起来
-        asr_text = guide_mother.audit_source_text(_sources)
-        # 出图前仍重判已选帧；不合格时留下缺图记录，不换一张不相关的画面冒充证据。
-        frame_items = ([] if checklist_mother is not None else
-                       _guide_frames_for(summary, _fast_config(), may_judge=False))
-        import copy
-        import shutil
-        stage = ai_poster.OUTPUT_DIR / ("_pending-%d-%s" % (summary["id"], uuid.uuid4().hex))
-        options = dict(theme=theme, title=title, progress_cb=cb, force=force,
-                       text_mode=text_mode, photo=photo, bases=bases or None,
-                       fact_evidence=fact_evidence, fact_checked_by=fact_checked_by,
-                       fact_ctx=_fact_ctx(summary), provenance=prov, asr_text=asr_text,
-                       frame_items=frame_items)
-        asset = OUTPUT_DIR / "promo" / "mini-dungeons.png"
-        try:
-            outgoing_plan = plan
-            if checklist_mother is not None:
-                from src import guide_checklist
-                outgoing_plan = guide_checklist.with_cover(plan)
-            render_plan = copy.deepcopy(outgoing_plan)
-            # 已逐页确认并看过的裁剪图保持原样。原帧审核负责裁剪与回读。
-            if checklist_image_proof:
-                from src import checklist_frames, guide_checklist
-                try:
-                    checklist_frames.freeze(render_plan, stage)
-                except guide_checklist.ChecklistError as exc:
-                    raise ai_poster.PosterError(str(exc)) from exc
-                options["provenance"] = dict(
-                    prov or {}, materials=list((prov or {}).get("materials") or []) + checklist_image_proof)
-            manifest = ai_poster.generate_poster(
-                summary, _fast_config(), ratio=ratio, plan=render_plan, publish=publish,
-                reused_frames=[] if checklist_mother is not None else None,
-                copies=copies, do_review=do_review, preview_clicks=clicks,
-                publish_channel=publish_channel, form=pk_form, output_dir=stage, **options)
-            if checklist_mother is not None:
-                _checklist_placed_frames(outgoing_plan, manifest)
-            if also_wechat:
-                cb("用同一份攻略正文排版公众号 3:4 图文…")
-                try:
-                    manifest["wechat_companion"] = poster_companion.render_wechat(
-                        stage, summary, _fast_config(), outgoing_plan, publish or {},
-                        ai_poster.generate_poster, asset, primary=manifest, **options)
-                    if checklist_mother is not None:
-                        wechat_manifest = json.loads((stage / "wechat" / "manifest.json").read_text(encoding="utf-8"))
-                        _checklist_placed_frames(outgoing_plan, wechat_manifest)
-                except ai_poster.PosterError as exc:
-                    exc.args = ("公众号 3:4 排版未完成：%s" % exc,)
-                    raise
-            elif publish_channel == "wechat" and ai_poster.guide_only_plan(plan):
-                poster_companion.add_mini_promo(stage, manifest, asset)
-            poster_companion.rebase_photos(manifest, stage, ai_poster.OUTPUT_DIR / str(summary["id"]))
-            _atomic_json(stage / "manifest.json", manifest)
-            previous = _poster_load_plan(summary["id"], checklist=checklist_mother is not None) or {}
-            plan_run_id = (previous.get("model_usage") or {}).get("run_id") or ""
-            _attach_model_run(stage / "manifest.json", model_usage.current().run_id,
-                              plan_run_id=plan_run_id)
-            if (checklist_mother is not None and also_wechat
-                    and not (manifest.get("wechat_companion") or {}).get("publishable")):
-                raise ai_poster.PosterError("公众号版本还有发布检查未通过，已保留当前成品")
-            if not manifest.get("publishable", True):
-                previous_package = _poster_approved_plan(ai_poster.get_package(summary["id"]))
-                if previous_package or checklist_mother is not None:
-                    raise ai_poster.PosterError("新版本还有发布检查未通过，已保留当前成品，请检查本次草稿")
-            _poster_promote_staged(summary["id"], stage, plan["source_revision"],
-                                   plan["mother_revision"], checklist_revision=plan.get("checklist_revision"))
-        finally:
-            if stage.exists():
-                shutil.rmtree(stage)
-        v = manifest.get("verify") or {}
-        rv = manifest.get("review") or {}
-        ts_chk = manifest.get("typeset") or {}
-        errs = [i for i in (manifest.get("lint") or []) if i.startswith("error")]
-        _poster_status["package"] = {"id": manifest["id"], "title": manifest["title"],
-                                     "url": manifest["url"], "chars": manifest["text_chars"],
-                                     "copies": manifest.get("copies") or 1,
-                                     "verify_ok": v.get("ok"), "review": rv,
-                                     "text_mode": manifest.get("text_mode"),
-                                     "photo": manifest.get("photo") or "",
-                                     "photo_frac": manifest.get("photo_frac"),
-                                     "cost": manifest.get("cost_yuan_estimate"),
-                                     "typeset_problems": ts_chk.get("problems") or [],
-                                     "lint": manifest.get("lint") or [],
-                                     # 放行不等于能发：界面按这个字段决定写"已就绪"还是"不可发布"
-                                     "publishable": manifest.get("publishable", True),
-                                     # 证据链缺登记：单独一个旗子，不再并进 publishable
-                                     "needs_evidence": bool(manifest.get("needs_evidence")),
-                                     "frames_refilled": manifest.get("frames_refilled") or [],
-                                     "fact_gate": manifest.get("fact_gate") or {},
-                                     "provenance": manifest.get("provenance") or {},
-                                     "action_gate": manifest.get("action_gate") or {},
-                                     "photos_unjudged": manifest.get("photos_unjudged") or []}
-        _poster_status["plan"] = {"plan": manifest["plan"], "publish": manifest["publish"],
-                                  "violations": errs, "chars": manifest["text_chars"],
-                                  "fidelity": fidelity,
-                                  "prompt_text": manifest["prompt_text"],
-                                  "publish_channel": manifest.get("publish_channel") or "toutiao",
-                                  "form": manifest.get("form") or ""}
-        # 出图后这一份（含换过的那几张画面）才是真印出去的，备份要跟着更新
-        _poster_save_plan(summary["id"], _poster_status["plan"])
-        score = ("，视觉评审 %s/%s 分" % (rv.get("score"), rv.get("full"))) if rv.get("score") else ""
-        # 「图出了」和「能发了」是两件事：待核事实没凭据、或编辑证据链缺项时，
-        # 末尾这句必须说清不可发布，否则人看见 ✅ 就以为过了（2026-10-21 Codex P1 + 原创增量单）
-        reasons = []
-        if not manifest.get("publishable", True):
-            fg_hard = len((manifest.get("fact_gate") or {}).get("hard") or [])
-            if fg_hard:
-                reasons.append("%d 条待核事实没有逐条凭据" % fg_hard)
-            act_of = len((manifest.get("action_gate") or {}).get("overflow") or [])
-            if act_of:
-                reasons.append("%d 条建议的数值/选项名在原转写里定位不到（待回听/待游戏核）" % act_of)
-        block = ("，⛔ 不可发布：" + "；".join(reasons)) if reasons else ""
-        # 编辑证据链缺登记：号主 10-23 拍板放宽，不再拦在最后一步（图能出、也能发），
-        # 但那句话必须留在结果里——放宽不等于抹掉，发之前那三行还是得补。
-        prov_gaps = len((manifest.get("provenance") or {}).get("gaps") or [])
-        ev = ("，⚠️ 编辑证据链缺 %d 项（%s）：这张能发，但发前把「问题/新增/依据」和"
-              "画面使用依据补上" % (prov_gaps, (manifest.get("provenance") or {}).get("label") or "")) \
-            if prov_gaps else ""
-        # 出图前核对换掉/补不出的那几页要点名，否则"② 看版面有图、③ 出来没图"又成了玄学
-        rf = ["第 %d 页→%s" % (r.get("page"), r.get("frame") or "补不出")
-              for r in (manifest.get("frames_refilled") or [])]
-        rfb = ("，🔁 出图前核对换过画面：" + "、".join(rf)) if rf else ""
-        placed = " · 含封面" if checklist_mother is not None else ""
-        if checklist_image_proof:
-            placed += " · %d 页正文已配图" % len(checklist_image_proof)
-        if manifest.get("text_mode") == "typeset":
-            warn = ("，⚠️ 版面提示：" + "；".join(ts_chk.get("problems") or [])) if ts_chk.get("problems") else ""
-            _poster_status["progress"] = "✅ 海报已生成（%d 字，字由程序排版、不存在错字）%s%s%s%s" % (
-                manifest["text_chars"], score, warn, rfb, placed + block + ev)
-        else:
-            _poster_status["progress"] = "✅ 海报已生成（%d 字）%s%s%s%s" % (
-                manifest["text_chars"], score,
-                "" if v.get("ok") else "，⚠️ 图面文字校验未通过，发布前人眼复核",
-                rfb, block + ev)
+        _execute_poster_render(
+            summary=summary, theme=theme, title=title, ratio=ratio,
+            publish_channel=publish_channel, pk_form=pk_form, plan=plan, publish=publish,
+            checklist_mother=checklist_mother, checklist_image_proof=checklist_image_proof,
+            force=force, fact_evidence=fact_evidence, fact_checked_by=fact_checked_by,
+            do_review=do_review, text_mode=text_mode, copies=copies, photo=photo,
+            bases=bases, clicks=clicks, also_wechat=also_wechat,
+        )
 
     snapshot = {"plan": plan, "publish": publish or {},
                 "publish_channel": publish_channel, "form": pk_form}
@@ -6527,6 +7025,19 @@ def _judge_thread(sid, aweme_id):
         _frames_set(sid, running=False, done=True, error=str(e)[:200])
 
 
+@app.route("/api/marketing/config", methods=["GET", "POST"])
+def api_marketing_config():
+    from src import marketing_hooks
+    if request.method == "GET":
+        return jsonify(marketing_hooks.load_config())
+    data = request.get_json(force=True, silent=True)
+    try:
+        saved = marketing_hooks.save_config(data or {})
+        return jsonify({"ok": True, "config": saved})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
 @app.route("/api/poster/styles")
 def api_poster_styles():
     """风格预设名单由后端下发：配方原文只有一份，前端不抄一遍才不会漂移。"""
@@ -7015,6 +7526,58 @@ _bili_job = {"kind": "", "running": False, "done": True, "progress": "", "error"
              "result": None, "started_at": "", "elapsed": 0}
 _bili_job_lock = threading.Lock()
 
+# 当前正在转的那一条。progress 文案只在每条开头写一次，长片转 8-10 分钟期间
+# 文案就冻在"已用 0 分 0 秒"，采集页看着像卡死。这里记下这条的起点和分句进度文件，
+# 查询时现算，UI 才能看出它是还在动还是真停了。
+_bili_item = {"t0": 0.0, "i": 0, "n": 0, "bvid": "", "dur": 0, "clip": 0,
+              "mode": "转写", "frames": False, "key": "",
+              "tot": 0, "left": 0, "scope": ""}
+
+
+def _bili_item_seen() -> tuple:
+    """本条转写到哪了：读分句进度文件（每解出一句就落盘）。
+    返回 (已转秒, 本条音频总秒, 距上次落盘秒数)；读不到就是 (0, 0, 0)。"""
+    it = _bili_item
+    if not it.get("key"):
+        return 0.0, 0.0, 0
+    p = OUTPUT_DIR / "bili_asr_tmp" / (it["key"] + ".progress.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            last_end = float(json.load(f).get("last_end") or 0)
+        age = int(time.time() - p.stat().st_mtime)
+    except Exception:
+        return 0.0, 0.0, 0
+    total = float(it.get("clip") or it.get("dur") or 0)
+    return last_end, total, age
+
+
+def _bili_item_line() -> str:
+    """当前这条的实时文案：用当前时间重算"已用"，再叠上本条音频的转写进度。"""
+    it = _bili_item
+    if not it.get("t0"):
+        return ""
+    spent = int(time.time() - it["t0"])
+    tail = ("含抽帧" if it.get("frames") else
+            ("太长只转写" if it.get("mode") != "补帧" else "只抽帧"))
+    line = ("%s %d/%d：%s（%d 分钟长，%s%s，已用 %d 分 %d 秒"
+            % (it.get("mode") or "转写", it.get("i") or 0, it.get("n") or 0,
+               it.get("bvid") or "", int(it.get("dur") or 0) // 60, tail,
+               ("，取前 %d 分钟" % (int(it.get("clip") or 0) // 60))
+               if it.get("clip") else "", spent // 60, spent % 60))
+    got, total, age = _bili_item_seen()
+    if total > 0 and got > 0:
+        line += "；本条已转 %.0f%%（%.0f/%.0f 分钟）" % (
+            min(99.0, got * 100.0 / total), got / 60.0, total / 60.0)
+        if age >= 300:
+            # 分句落盘停了 5 分钟：模型可能真卡住了，别让人一直猜
+            line += "，⚠️ 已 %d 分钟无新分句" % (age // 60)
+    if it.get("tot"):
+        # 每批都是从 1/150 重新数，光看这个数字会以为"还在原地"；把跨批累计一起报出来
+        line += "；%s累计 %d/%d 已完成，还剩 %d 条" % (
+            it.get("scope") or "", int(it["tot"]) - int(it.get("left") or 0),
+            int(it["tot"]), int(it.get("left") or 0))
+    return line + "）"
+
 
 def _job_start(store: dict, lock, kind: str, fn) -> bool:
     """跑一个后台采集任务并把它那份状态写进 store。同一时刻同一档只允许一个：
@@ -7047,6 +7610,94 @@ def _job_start(store: dict, lock, kind: str, fn) -> bool:
 
 def _bili_job_start(kind: str, fn) -> bool:
     return _job_start(_bili_job, _bili_job_lock, kind, fn)
+
+
+# ── 作业计划落盘：重启不该把正在跑的转写计划蒸发掉 ──────────────────────
+def _bili_job_state_read() -> dict:
+    job = _bili_chain_read().get("job")
+    return job if isinstance(job, dict) else {}
+
+
+def _bili_job_state_write(patch: dict) -> None:
+    """把作业状态写进自动链同一份状态文件（queue/spent 不会被覆盖）。"""
+    data = _bili_chain_read()
+    job = data.get("job") if isinstance(data.get("job"), dict) else {}
+    job.update(patch or {})
+    data["job"] = job
+    _bili_chain_write(data)
+
+
+def _bili_job_start_persist(kind: str, spec: dict, fn) -> bool:
+    """起一个"能续跑"的 B 站作业：计划先落盘，正常结束再标 running=False。
+
+    为什么记在 `bili_chain_state.json` 的 `job` 键里：工作台重启会直接杀掉转写线程，
+    只在内存里的计划（哪个号、多少条、什么模式）会一起消失。下次启动读到 running=True
+    就知道上一次是被硬杀的，窗口内直接续跑，窗口外排回队列。
+    不新建文件也是为了让 e2e 把 BILI_CHAIN_STATE 指到临时路径时一起被隔离。
+    """
+    if _bili_job.get("running"):
+        return False          # 槽被占时别覆盖正在跑那一单的计划
+    _bili_job_state_write({"kind": kind, "spec": spec or {}, "running": True,
+                           "started_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+
+    def _wrapped(progress):
+        try:
+            return fn(progress)
+        finally:
+            _bili_job_state_write({"running": False,
+                                   "finished_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+
+    if not _bili_job_start(kind, _wrapped):
+        _bili_job_state_write({"running": False,
+                               "cancelled_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        return False
+    return True
+
+
+def _bili_resume_interrupted(now=None) -> str:
+    """启动时接住上一次被硬杀的作业：窗口内直接续跑，窗口外排回队列。
+
+    目标就一句："重启后正在跑的转写不能白跑"。计划已落盘（见 `_bili_job_start_persist`），
+    已转完的句子也按 BV 号落了 checkpoint（见 `bilibili_fetcher._transcribe_resumable`），
+    所以这里只需要把"还没跑完的那批"重新交出去，不用从头再来。
+    """
+    st = _bili_job_state_read()
+    if not st.get("running"):
+        return ""
+    spec = st.get("spec") if isinstance(st.get("spec"), dict) else {}
+    kind = str(st.get("kind") or "asr")
+    plan = []
+    for item in (spec.get("plan") or []):
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            a, n = str(item[0] or "").strip(), int(item[1] or 0)
+            if a and n > 0:
+                plan.append((a, n))
+    if not plan:
+        # 手动作业只记了 author/limit；没记到具体号的（author 为空）交给积压队列兜底
+        author = str(spec.get("author") or "").strip()
+        limit = max(1, int(spec.get("limit") or 20))
+        if author:
+            plan = [(author, limit)]
+    _bili_job_state_write({"running": False,
+                           "interrupted_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    if not plan:
+        return "[启动] 上次 B 站作业被重启打断；没记到具体号，积压会按队列重新排"
+    if kind == "asr-auto" and _bili_in_window(now) and not _bili_job.get("running"):
+        try:
+            from src.bilibili_fetcher import load_cookie
+            ck, _where = load_cookie()
+        except Exception:
+            ck = ""
+        if _bili_job_start_persist("asr-auto", {"plan": [[a, int(n)] for a, n in plan]},
+                                   lambda p, _pl=plan: _bili_chain_run(p, _pl)):
+            return ("[启动] 续跑上次被重启打断的转写：%s"
+                    % "、".join("%s %d 条" % (a, n) for a, n in plan))
+    if kind in ("asr", "asr-auto"):
+        for a, n in plan:
+            _bili_chain_queue(a, int(n))
+        return ("[启动] 上次转写被重启打断，%d 条已排回队列，窗口内接着跑"
+                % sum(n for _a, n in plan))
+    return "[启动] 上次作业（%s）被重启打断，已清掉状态" % kind
 
 
 @app.route("/api/bilibili/collection", methods=["POST"])
@@ -7121,7 +7772,7 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
         # 新料都在池子里，积压的老料永远排在窗口外面——11-02 早上实测到的就是
         # 「0/0 条抽出 0 张；20 条已有帧池，没重下」，看着像跑过，其实一条没补。
         window = content_store.pending_bili_frames(
-            DB_PATH, limit=cap * 6, season_author=author, max_seconds=max_minutes * 60)
+            DB_PATH, limit=cap * 6, season_author=author, max_seconds=frame_max_min * 60)
         rows = []
         for r in window:
             if len(rows) >= cap:
@@ -7135,17 +7786,49 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
                     "note": "这个号有正文的素材都已有帧池（查了 %d 条），没有要补的"
                             % len(window)}
     else:
+        # 长录像不再截掉：只取前 `max_minutes` 分钟转写，见下面的 clip_sec
         rows = content_store.pending_bili_transcripts(
-            DB_PATH, limit=limit, season_author=author, max_seconds=max_minutes * 60)
+            DB_PATH, limit=limit, season_author=author)
     if not rows:
-        return {"ok": True, "note": "没有可转写的 B 站素材（正文都已有，或都超过 %d 分钟）"
-                % max_minutes}
-    audio_min = sum(int(r.get("duration_sec") or 0) for r in rows) / 60.0
+        return {"ok": True, "note": "没有可转写的 B 站素材（正文都已有）"}
+    # 跨批累计：每批的条内计数都从 1 开始，只报 "1/150" 会让人以为一直在原地。
+    # 批量开始时算一次总量与待转量，逐条递减，放进进度串。
+    tot_n = left_n = 0
+    scope = "全库" if not author else "「%s」" % author
+    if not frames_only:
+        try:
+            cond = " AND COALESCE(author, '') = ?" if author else ""
+            args = (author,) if author else ()
+            with _db_lock:
+                conn = content_store.connect(DB_PATH)
+                try:
+                    tot_n = int(conn.execute(
+                        "SELECT COUNT(*) FROM videos WHERE source_sheet='B站视频'" + cond,
+                        args).fetchone()[0])
+                finally:
+                    conn.close()
+            # 剩余量必须和队列同一口径（好赛雷只算近 3 个月），否则会显示"还剩 448"
+            # 而实际队列已经是 0，看着像还有一堆活没干。
+            left_n = content_store.bili_pending_left(DB_PATH, author or "")
+        except Exception:
+            tot_n = left_n = 0
+    cap_sec = max(0, int(max_minutes or 0) * 60)
+    clip_rows = 0
+    audio_min = 0.0
+    for r in rows:
+        dur = int(r.get("duration_sec") or 0)
+        if cap_sec and dur > cap_sec:
+            clip_rows += 1
+            audio_min += cap_sec / 60.0
+        else:
+            audio_min += dur / 60.0
     # 本机 faster-whisper 实测约 5.5 倍实时（见记忆/README），先给预计时间再开跑，
     # 别让他自己发现"做不完"
-    progress("%s %d 条、共 %.1f 小时片长，预计约 %.0f 分钟（跳过超 %d 分钟的长录像）…"
+    progress("%s %d 条、共 %.1f 小时片长，预计约 %.0f 分钟%s…"
              % ("补帧" if frames_only else "转写", len(rows), audio_min / 60.0,
-                audio_min / 5.5 if not frames_only else audio_min / 20.0, max_minutes))
+                audio_min / 5.5 if not frames_only else audio_min / 20.0,
+                ("（其中 %d 条长录像只转前 %d 分钟）" % (clip_rows, max_minutes))
+                if (clip_rows and not frames_only) else ""))
     done = 0
     chars = 0
     failed = []
@@ -7171,8 +7854,8 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
     t0 = time.time()
     for i, r in enumerate(rows, 1):
         context = "%s %s" % (games.get(r["id"], ""), r.get("title") or "")
-        mins = int(time.time() - t0) // 60
         dur = int(r.get("duration_sec") or 0)
+        clip_sec = cap_sec if (cap_sec and dur > cap_sec and not frames_only) else 0
         want_fr = int(frame_max_min or 0) > 0 and dur <= int(frame_max_min) * 60
         dl_ok, dl_why = True, ""
         if want_fr or frames_only:
@@ -7181,10 +7864,14 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
             if not dl_ok:
                 want_fr = False
                 disk_skip += 1
-        progress("%s %d/%d：%s（%d 分钟长，%s，已用 %d 分 %d 秒）"
-                 % ("补帧" if frames_only else "转写", i, len(rows), r["aweme_id"], dur // 60,
-                    "含抽帧" if want_fr else ("太长只转写" if not frames_only else "只抽帧"),
-                    mins, int(time.time() - t0) % 60))
+        _bili_item.update({"t0": time.time(), "i": i, "n": len(rows),
+                           "bvid": r["aweme_id"], "dur": dur, "clip": clip_sec,
+                           "mode": "补帧" if frames_only else "转写",
+                           "frames": bool(want_fr),
+                           "key": "%s.asr%s" % (r["aweme_id"], clip_sec or "full"),
+                           "tot": tot_n, "left": max(0, left_n - done),
+                           "scope": scope})
+        progress(_bili_item_line())
         text = note_err = ""
         frames = 0
         try:
@@ -7207,8 +7894,15 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
                                                         model_size=model_size, workdir=work)
             else:
                 with asr_fix.material_context(context):
-                    text, note_err = _audio_asr(r["aweme_id"], cookie=cookie,
-                                                model_size=model_size, workdir=work)
+                    if clip_sec:
+                        # 长录像只取前 N 分钟（号主 11-26 拍板）：全片 4 小时的直播
+                        # 转完要 45 分钟机器时间，收益撑不起成本
+                        text, note_err = _audio_asr(r["aweme_id"], cookie=cookie,
+                                                    model_size=model_size, workdir=work,
+                                                    max_seconds=clip_sec)
+                    else:
+                        text, note_err = _audio_asr(r["aweme_id"], cookie=cookie,
+                                                    model_size=model_size, workdir=work)
                 if want_fr is False and dl_ok and not frames_only:
                     no_fr += 1           # 纯粹因为太长才不抽帧的，跟"盘子不够"分开报
         except Exception as e:
@@ -7241,6 +7935,9 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
             note += "；关键帧 %d 条 / %d 张（0 元，判帧等到出图那次再花）" % (fr_rows, fr_frames)
             if no_fr:
                 note += "，另有 %d 条超 %d 分钟只转写没抽帧" % (no_fr, frame_max_min)
+        if clip_rows:
+            note += ("；其中 %d 条超 %d 分钟的长录像只转前 %d 分钟（未跳过，音频也只取这一段）"
+                     % (clip_rows, max_minutes, max_minutes))
     if disk_skip:
         note += "；%d 条因为空闲不够没下整片（底线 %.0fGB）" % (disk_skip, _MIN_FREE_GB)
     if swept:
@@ -7255,13 +7952,13 @@ def _bili_transcribe_job(progress, author: str, limit: int, model_size: str,
 
 # ── B 站自动链：窗口、上限、落盘队列（号主 11-02 拍：吃 CPU 的都排后半夜）──────
 BILI_CHAIN_WINDOW = ("01:50", "07:00")   # 只有这段时间允许起自动转写/抽帧作业
-BILI_CHAIN_DAILY_CAP = 100              # 一晚最多转这么多条：实测 2.5 分钟/条，100 条约 4.2 小时，
+BILI_CHAIN_DAILY_CAP = 150              # 一晚最多转这么多条：实测 2.5 分钟/条，100 条约 4.2 小时，
                                         # 仍在 5 小时 10 分的窗口里（60 条是当初保守拍的，
                                         # 结果是当天没新料的那晚也啃不动积压）
 BILI_FRESH_RESERVE = 40                 # 积压补啃必须给"当天新料"留的额度（两个号各 20 是实测 inflow）
 BILI_DRAIN_FROM = "05:30"               # 积压只啃窗口尾段：01:50 就开啃会把 02:00 那轮新料挤到明天
-BILI_MIN_PER_CLIP = 3                   # 每条占多少分钟机器时间（实测 2.5，往上取整留余量）
-BILI_ASR_MAX_MIN = 45                   # 超过这个条长的直播录像不自动下，额度不许记在空账上
+BILI_MIN_PER_CLIP = 3                   # 短素材每条占多少分钟机器时间（实测 2.5，往上取整留余量）
+BILI_ASR_MAX_MIN = 45                   # 超这个条长的录像**不再跳过**：只取前 45 分钟转写
 BILI_CHAIN_STATE = ROOT / "config" / "bili_chain_state.json"
 
 
@@ -7373,15 +8070,53 @@ def _bili_chain_drain_budget(now=None) -> int:
 
 
 def _bili_chain_backlog():
-    """库里还有正文空着的 B 站素材吗 → (按最新积压排的 [(号, 条数)], {号: 条数})。
+    """库里还有正文空着的 B 站素材吗 → (按最新积压排的 [(号, 条数)], {号: 条数}, {号: 每条机器分钟})。
 
-    条数只算**这一档真转得动**的（≤ `BILI_ASR_MAX_MIN` 分钟）：长录像根本不下，
-    按它排队等于把额度记在空账上。
+    **长录像也在里面**：超过 `BILI_ASR_MAX_MIN` 分钟的不再跳过，转写时只取前 45 分钟。
+    以前按条长把它们排除在积压账外，造型上"额度不记空账"，实际是好赛雷 38 条长录像
+    永远排不到（2026-11-26 号主拍板：长录像走只取前 45 分钟）。
+    `est` 是按真实片长估的**每条机器分钟**（whisper 实测 5.5 倍实时 + 下载/起停余量），
+    窗口尾段补啃时用它把一轮压进窗口关闭前的时间里。
     """
-    rows = content_store.bili_pending_authors(DB_PATH, max_seconds=BILI_ASR_MAX_MIN * 60)
+    rows = content_store.bili_pending_authors(DB_PATH, clip_seconds=BILI_ASR_MAX_MIN * 60)
     order = [((r.get("author") or "").strip(), int(r.get("n") or 0)) for r in rows]
     order = [(a, n) for a, n in order if a and n > 0]
-    return order, {a: n for a, n in order}
+    est = {}
+    for a, n in order:
+        row = next((r for r in rows if (r.get("author") or "").strip() == a), {})
+        secs = float(row.get("secs") or 0)
+        avg_min = (secs / n / 60.0) if n and secs > 0 else float(BILI_ASR_MAX_MIN)
+        avg_min = min(avg_min, float(BILI_ASR_MAX_MIN))
+        est[a] = round(max(float(BILI_MIN_PER_CLIP), avg_min / 5.5 + 0.5), 2)
+    return order, {a: n for a, n in order}, est
+
+
+def _bili_chain_mins_left(now=None) -> int:
+    """离窗口关闭还有多少分钟（长录像补啃要按这个把一轮压进去）。"""
+    now = plan_series.cn_now(now)
+    hh, mm = [int(x) for x in BILI_CHAIN_WINDOW[1].split(":")]
+    end = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return max(0, int((end - now).total_seconds() // 60))
+
+
+def _bili_chain_trim(limits, est, minutes_left):
+    """把这一轮的条数按真实片长压进剩余时间；压不下的号本轮先不派。
+
+    只用在窗口尾段的积压补啃（`_bili_chain_flush(budget=...)`）：长录像一条按 45 分钟
+    折算约 8.7 分钟机器时间，不按片长收口的话 30 条就能跑过 07:00，白天跟他抢机器。
+    """
+    if not est or minutes_left <= 0:
+        return limits
+    out = {}
+    used = 0.0
+    for a, want in limits.items():
+        cost = float(est.get(a) or BILI_MIN_PER_CLIP)
+        can = int((minutes_left - used) // cost)
+        take = min(int(want), max(0, can))
+        if take > 0:
+            out[a] = take
+            used += take * cost
+    return out
 
 
 def _bili_chain_limits(queue, drain=(), pending=None, budget=None):
@@ -7472,13 +8207,16 @@ def _bili_chain_flush(now=None, budget=None, at="") -> str:
     `budget` 是这一轮能派下去的条数（默认今晚剩余额度；积压那一档由调用方收紧）。
     """
     queue = _bili_chain_load()
-    backlog, pending = _bili_chain_backlog()
+    backlog, pending, est = _bili_chain_backlog()
     in_q = set(a for a, _n in queue)
     drain = [(a, n) for a, n in backlog if a not in in_q]
     if not queue and not drain:
         return ""
     left = _bili_chain_budget(now) if budget is None else int(budget)
     limits = _bili_chain_limits(queue, drain, pending, left)
+    if budget is not None and est:
+        # 窗口尾段的补啃按真实片长收口：长录像只转前 45 分钟也不该把窗口跑穿
+        limits = _bili_chain_trim(limits, est, _bili_chain_mins_left(now))
     total = sum(limits.values())
     who_plan = "，".join(x for x in (
         "、".join("%s %d 条（新）" % (a, limits[a])
@@ -7495,6 +8233,9 @@ def _bili_chain_flush(now=None, budget=None, at="") -> str:
                 % (who_all, clock, BILI_CHAIN_WINDOW[0], BILI_CHAIN_WINDOW[1],
                    "；%s 排不到额度" % "、".join(starved) if starved else ""))
     if total <= 0:
+        if budget is not None:
+            return ("[B 站自动链] 离窗口关闭只剩 %d 分钟，按真实片长排不下一轮，%s 留在队列等明晚"
+                    % (_bili_chain_mins_left(now), who_all))
         return ("[B 站自动链] 今晚的额度用完（上限 %d 条、已派 %d 条），本轮 %s 留在队列里等明晚；"
                 "新料的预备量 %d 条不许让积压动"
                 % (BILI_CHAIN_DAILY_CAP, _bili_chain_spent(now), who_all,
@@ -7505,16 +8246,17 @@ def _bili_chain_flush(now=None, budget=None, at="") -> str:
                 % (_bili_job.get("kind") or "?", total))
     plan = [(a, limits[a]) for a in [x for x, _y in queue] + [x for x, _y in drain]
             if limits.get(a)]
-    if not _bili_job_start("asr-auto", lambda p: _bili_chain_run(p, plan)):
+    spec = {"plan": [[a, int(n)] for a, n in plan]}
+    if not _bili_job_start_persist("asr-auto", spec, lambda p: _bili_chain_run(p, plan)):
         return "[B 站自动链] 任务槽抢不到，%d 条留在队列里" % total
     _bili_chain_save([])
     _bili_chain_spend(total, now)
     if any(limits.get(a) for a, _n in drain):
         _bili_chain_mark_drained(now)
     return ("[B 站自动链] %s已起作业：%s（本轮 %d 条，今晚额度剩 %d 条 / 上限 %d 条，"
-            "窗口 %s–%s，超 %d 分钟的只转写、抽帧 0 元）%s"
+            "窗口 %s–%s，超 %d 分钟的取前 %d 分钟转写、抽帧 0 元）%s"
             % (at, who_plan or "积压素材", total, _bili_chain_budget(now), BILI_CHAIN_DAILY_CAP,
-               BILI_CHAIN_WINDOW[0], BILI_CHAIN_WINDOW[1], BILI_ASR_MAX_MIN,
+               BILI_CHAIN_WINDOW[0], BILI_CHAIN_WINDOW[1], BILI_ASR_MAX_MIN, BILI_ASR_MAX_MIN,
                "；积压排不到的号 %s（额度被新料占满）" % "、".join(starved) if starved else ""))
 
 
@@ -7572,7 +8314,9 @@ def api_bilibili_asr():
         return _bili_transcribe_job(progress, author, limit, model_size,
                                     max_minutes, frame_max, cookie, mode=mode)
 
-    if not _bili_job_start("asr" if mode != "frames" else "frames", _job):
+    spec = {"author": author, "limit": limit, "model_size": model_size,
+            "max_minutes": max_minutes, "frame_max": frame_max, "mode": mode}
+    if not _bili_job_start_persist("asr" if mode != "frames" else "frames", spec, _job):
         return jsonify({"ok": False, "error": "已有一个 B 站采集任务在跑，等它结束再点"}), 409
     return jsonify({"ok": True, "started": True, "limit": limit, "model": model_size,
                     "mode": mode, "frames_max_minutes": frame_max})
@@ -7582,6 +8326,217 @@ def api_bilibili_asr():
 def api_bilibili_job():
     """合集入库 / 补转写这两个后台任务共用的进度。"""
     out = dict(_bili_job)
+    if out["running"]:
+        try:
+            job_t0 = time.mktime(time.strptime(out["started_at"], "%Y-%m-%d %H:%M:%S"))
+            out["elapsed"] = int(time.time() - job_t0)
+            # 本条正在转：按当前时间重算文案，别让"已用 0 分 0 秒"冻在开头那一行
+            if _bili_item.get("t0") and _bili_item["t0"] >= job_t0 - 5:
+                line = _bili_item_line()
+                if line:
+                    out["progress"] = line
+                    out["item"] = {"index": _bili_item.get("i") or 0,
+                                   "total": _bili_item.get("n") or 0,
+                                   "bvid": _bili_item.get("bvid") or ""}
+        except Exception:
+            pass
+    return jsonify(out)
+
+
+# ── 抖音补转写：定向补几条缺正文的订阅素材（2026-11-26）──────────────
+# 为什么单独开一格：订阅同步只在"新视频入库"那一刻跑 ASR，失败后没有第二个入口；
+# 而且转写返回空串时旧逻辑把空串写进备注，事后查不出是没口播、音频轨缺失还是静默失败。
+# 这里只重跑缺失的条目，成功写正文，失败必须落一句可追溯的原因。
+_dy_asr_job = {"kind": "asr", "running": False, "done": True, "progress": "",
+               "error": "", "result": None, "started_at": "", "elapsed": 0}
+_dy_asr_lock = threading.Lock()
+
+
+def _dy_asr_targets(ids=None, limit=50) -> list:
+    """缺正文的抖音订阅视频。图文没有视频轨，不在补转范围（它走 douyin_note）。"""
+    sql = ("SELECT id, aweme_id, video_url, author, source_sheet, source_row, title, "
+           "author_sec_uid "
+           "FROM videos WHERE source = 'subscription' AND source_sheet = '抖音视频数据' "
+           "AND TRIM(COALESCE(transcript, '')) = '' AND COALESCE(video_url, '') <> ''")
+    args: list = []
+    if ids:
+        sql += " AND id IN (%s)" % ",".join("?" * len(ids))
+        args.extend(ids)
+    sql += " ORDER BY published_at DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    with _db_lock:
+        conn = content_store.connect(DB_PATH)
+        try:
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+        finally:
+            conn.close()
+
+
+def _dy_db_write(rec: dict, text: str, reason: str) -> None:
+    """SQLite 立即落一条：进程中途被重启也不会把已完成的进度一起丢掉。"""
+    with _db_lock:
+        conn = content_store.connect(DB_PATH)
+        try:
+            if text:
+                conn.execute(
+                    "UPDATE videos SET transcript = ?, subs_status = 'ASR转写', remark = '', "
+                    "updated_at = datetime('now','localtime') WHERE id = ?", (text, rec["id"]))
+            else:
+                conn.execute(
+                    "UPDATE videos SET remark = ?, updated_at = datetime('now','localtime') "
+                    "WHERE id = ?", (reason[:500], rec["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _dy_asr_run(progress, ids, limit, model_size) -> dict:
+    """只走 douyin_parse，不走浏览器兜底。
+
+    两个坑：① 库里的 video_url 是分享页，直接 curl 下回来是反爬 HTML（实测 19/19 卡在
+    ffmpeg）；② fetch_video_info 解析不到时会拉 Chromium 兜底，13:31 那一轮就是死在这里
+    （node 抓不到 XHR，紧接着进程就没了，19 条只落了 9 条）。定向补转宁可记一条
+    "解析失败"，也不再拉浏览器。
+    """
+    targets = _dy_asr_targets(ids, limit)
+    total = len(targets)
+    ok, failed, skipped = 0, [], 0
+    # 抖音 cookie 只认 vendor/douyin_parse/douyin_cookie.txt。绝不能在这里调
+    # _setup_parser_and_cookie：它会把传进来的串覆盖写盘，而这里拿不到抖音 cookie
+    # （bilibili 的 load_cookie 在函数作用域里不存在 → NameError → 写空文件，13:39 就是这样把
+    # 完整 cookie 冲掉的）。只读不写，缺 cookie 就如实报错。
+    cookie_path = get_cookie_path()
+    cookie_str = cookie_path.read_text(encoding="utf-8").strip() if cookie_path.exists() else ""
+    parser = collector.get_douyin_parser(str(PARSER_DIR))
+    parser.set_cookie(cookie_str)
+    import openpyxl
+    wb = openpyxl.load_workbook(str(EXCEL_PATH))
+    try:
+        ws = wb["抖音视频数据"]
+        for i, rec in enumerate(targets, 1):
+            progress("[%d/%d] %s %s" % (i, total, rec.get("author") or "",
+                                        (rec.get("title") or "")[:16]))
+            row = int(rec.get("source_row") or 0)
+            # 行号是 Excel 里的物理位置，删过视频就会被腾空复用：对不上就不写，免得张冠李戴。
+            # 视频ID列有空缺的历史行（如 1070），但链接列还带着 aweme_id，按链接再认一次。
+            excel_id = str(ws.cell(row, 3).value or "") if row >= 2 else ""
+            excel_url = str(ws.cell(row, 1).value or "") if row >= 2 else ""
+            aid = str(rec.get("aweme_id") or "")
+            if row < 2 or (excel_id != aid and aid not in excel_url):
+                skipped += 1
+                reason = "Excel 行号已失效/被复用，未补转"
+                _dy_db_write(rec, "", reason)
+                failed.append({"id": rec["id"], "author": rec.get("author") or "",
+                               "reason": reason})
+                continue
+            # 上一轮已把正文写进 Excel、但进程重启没来得及入库：直接补库，不重跑 ASR
+            head = str(ws.cell(row, 7).value or "").strip()
+            if len(head) >= 8 and not head.startswith("["):
+                _dy_db_write(rec, head, "")
+                ok += 1
+                continue
+
+            # parse_video 吃的是分享页 URL，不是裸 aweme_id（传 ID 会全部"未返回播放地址"）
+            share_url = str(rec.get("video_url") or "").strip() \
+                or ("https://www.douyin.com/video/" + aid)
+            raw = {}
+            try:
+                raw = parser.parse_video(share_url) or {}
+            except Exception:
+                raw = {}
+            play = str(raw.get("nwm_url") or "").strip()
+            if not play:
+                reason = "解析失败：抖音 API 未返回播放地址（风控/已删除/仅粉丝可见）"
+                ws.cell(row, 15).value = reason
+                wb.save(str(EXCEL_PATH))
+                _dy_db_write(rec, "", reason)
+                failed.append({"id": rec["id"], "author": rec.get("author") or "",
+                               "reason": reason})
+                continue
+
+            text = ""
+            try:
+                text = collector.asr_transcribe(
+                    play, model_size=model_size, aweme_id=rec.get("aweme_id") or "",
+                    tag="抖音补转 %d" % i,
+                    context=str(raw.get("desc") or rec.get("title") or ""))
+                text = (text or "").strip()
+            except Exception as e:
+                text = "[转写失败] %s" % e
+
+            if text and not text.startswith("[") and len(text) >= 8:
+                ws.cell(row, 7).value = text
+                ws.cell(row, 11).value = text
+                ws.cell(row, 2).value = "已完成"
+                if not excel_id:
+                    ws.cell(row, 3).value = aid   # 顺手补上历史行缺失的视频ID
+                ws.cell(row, 15).value = ""
+                _dy_db_write(rec, text, "")
+                ok += 1
+            else:
+                if text and not text.startswith("[") and len(text) < 8:
+                    reason = "ASR仅返回 %d 字（疑似无有效口播/纯BGM）" % len(text)
+                else:
+                    reason = text or "ASR返回空文本（无口播/音频为空/音频轨缺失）"
+                ws.cell(row, 15).value = reason
+                _dy_db_write(rec, "", reason)
+                failed.append({"id": rec["id"], "author": rec.get("author") or "",
+                               "reason": reason[:160]})
+            wb.save(str(EXCEL_PATH))
+    finally:
+        wb.close()
+    try:
+        collector.update_video_index(str(EXCEL_PATH))
+    except Exception as e:
+        print("[抖音补转] 索引重建失败（正文已落库）:", e)
+    return {"ok": ok, "total": total, "failed": failed, "skipped": skipped,
+            "note": "抖音补转完成：%d/%d 条有正文，失败 %d 条" % (ok, total, len(failed))}
+
+
+@app.route("/api/douyin/asr", methods=["POST"])
+def api_douyin_asr():
+    """定向补转缺正文的抖音订阅素材。body: {ids?, limit?, model?}"""
+    data = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (data.get("ids") or []) if str(x).isdigit()]
+    limit = max(1, int(data.get("limit") or 50))
+    model_size = (data.get("model") or ASR_MODEL_DEFAULT).strip()
+    # cookie 不完整就别开跑：Argus 会 403 到底，17 条只会全部刷成同一句失败
+    st = _douyin_cookie_state()
+    if not st.get("complete"):
+        return jsonify({"ok": False, "error":
+                        "抖音 cookie 不完整，缺 %s；请先在「数据与同步 → 抖音 Cookie」"
+                        "粘贴完整请求头 Cookie 再补转"
+                        % ("、".join(st.get("missing") or []) or "UIFID")}), 400
+    with _dy_asr_lock:
+        if _dy_asr_job["running"]:
+            return jsonify({"ok": False, "error": "已有抖音补转任务在跑"}), 409
+        _dy_asr_job.update({"running": True, "done": False, "progress": "启动…",
+                            "error": "", "result": None,
+                            "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "elapsed": 0})
+
+    def _progress(msg):
+        _dy_asr_job["progress"] = msg
+
+    def _wrap():
+        try:
+            res = _dy_asr_run(_progress, ids, limit, model_size)
+            _dy_asr_job.update({"result": res, "progress": res.get("note", "")})
+        except Exception as e:
+            traceback.print_exc()
+            _dy_asr_job.update({"error": str(e), "progress": "失败: %s" % e})
+        finally:
+            _dy_asr_job["running"] = False
+            _dy_asr_job["done"] = True
+
+    threading.Thread(target=_wrap, daemon=True).start()
+    return jsonify({"ok": True, "started": True, "limit": limit, "ids": ids,
+                    "model": model_size})
+
+
+@app.route("/api/douyin/asr/job")
+def api_douyin_asr_job():
+    out = dict(_dy_asr_job)
     if out["running"]:
         try:
             out["elapsed"] = int(time.time() - time.mktime(
@@ -8141,7 +9096,7 @@ def _do_subscription_sync(sub_id=None, sub_ids=None, cookie=None):
         # 否则只勾 B 站订阅时又会重演"新素材永远缺 ai_tags"那个坑。
         if bilibili_subs:
             from src.bilibili_fetcher import (
-                sync_bilibili_user, load_cookie as _bili_load_cookie)
+                sync_bilibili_user, sync_bilibili_collection, load_cookie as _bili_load_cookie)
             bili_ck = ""
             try:
                 bili_ck, _bili_src = _bili_load_cookie()
@@ -8154,14 +9109,21 @@ def _do_subscription_sync(sub_id=None, sub_ids=None, cookie=None):
                     summary.append(f"{sub['author'] or sub['sec_uid']}: {note}")
             if bili_ck:
                 for si, sub in enumerate(bilibili_subs, 1):
-                    mid = (sub.get("sec_uid") or "").split(":", 1)[-1]
+                    raw_suid = (sub.get("sec_uid") or "")
+                    is_col = raw_suid.startswith("bili_col:")
+                    mid = raw_suid.split(":")[1] if is_col else raw_suid.split(":", 1)[-1]
+                    col_bvid = raw_suid.split(":")[2] if is_col and len(raw_suid.split(":")) >= 3 else ""
                     name = sub["author"] or ("UP " + mid)
-                    _sub_status["progress"] = f"[B站 {si}/{len(bilibili_subs)}] {name}: 拉投稿列表..."
+                    _sub_status["progress"] = f"[B站 {si}/{len(bilibili_subs)}] {name}: 拉{'合集' if is_col else '投稿'}列表..."
                     try:
                         with _db_lock:
                             known = content_store.get_bilibili_bvids(DB_PATH)
-                        res = sync_bilibili_user(mid, known_bvids=known,
-                                                 limit=BILI_SYNC_LIMIT, cookie=bili_ck)
+                        if is_col and col_bvid:
+                            res = sync_bilibili_collection(col_bvid, known_bvids=known,
+                                                           limit=100, cookie=bili_ck)
+                        else:
+                            res = sync_bilibili_user(mid, known_bvids=known,
+                                                     limit=BILI_SYNC_LIMIT, cookie=bili_ck)
                         if res["error"]:
                             with _db_lock:
                                 content_store.update_subscription_sync(
@@ -8176,9 +9138,10 @@ def _do_subscription_sync(sub_id=None, sub_ids=None, cookie=None):
                                     DB_PATH, sub["id"], 0, "无新投稿" + extra)
                             summary.append(f"{name}: 无新投稿{extra}")
                             continue
+                        video_author = name.split("·", 1)[0].strip() if is_col and "·" in name else name
                         with _db_lock:
                             inserted = content_store.insert_bilibili_videos(
-                                DB_PATH, new, author=name, sec_uid=sub["sec_uid"],
+                                DB_PATH, new, author=video_author, sec_uid=sub["sec_uid"],
                                 category=sub.get("category") or "",
                                 game=sub.get("game") or "")
                         new_rows += [(i.get("source_sheet"), i.get("source_row")) for i in inserted]
@@ -9170,7 +10133,7 @@ def _today_board(channel):
     fresh = [topic for topic in topics if topic["candidate_id"]]
     used.update(t["candidate_id"] for t in fresh)
     used.update(m["video_id"] for t in topics if not t["candidate_id"] for m in t["materials"])
-    for v in ops_today.recent_videos(DB_PATH, board["today"], used, 3):
+    for v in ops_today.recent_videos(DB_PATH, board["today"], used, 12):
         key = "today-%d" % v["id"]
         topics.append(ops_today.standalone_topic(key, v["title"], [v], "近期发布，尚未用于整合稿"))
     return board, topics
@@ -9290,7 +10253,11 @@ def api_ops_today():
         text_model = _editorial_config(required=True)["model"]
     except ValueError:
         text_model = ""
-    return jsonify({"today": board["today"], "channel": channel, "topics": fresh[:3], "existing": existing,
+    selected_topics, mix_summary = ops_today.allocate_ab_topics(fresh, total=5, a_ratio=0.7)
+    for _ex in existing:
+        ops_today.enrich_topic_tier(_ex)
+    return jsonify({"today": board["today"], "channel": channel, "topics": selected_topics, "existing": existing,
+                    "mix_summary": mix_summary,
                     "sources": sources, "last_match": status.get("last_ok"),
                     "match_error": match_error, "text_model": text_model,
                     "generation_enabled": bool(text_model) and _original_graphics_enabled()})
@@ -9470,6 +10437,14 @@ def _today_run(job, channel):
                 summary = _poster_get_summary(sid)
                 if not summary:
                     raise RuntimeError("整理稿不存在")
+                if job.get("auto_render"):
+                    _checklist_auto_build_package(
+                        summary, kind="auto", channel=channel, reading=True,
+                        also_wechat=(channel == "wechat"),
+                        progress_cb=lambda msg: job.update(progress=msg),
+                    )
+                    job["progress"] = "图文包已生成，请打开审核"
+                    return
                 _prepare_poster_checklist(summary, "auto", progress=lambda msg: job.update(progress=msg))
                 job["progress"] = "攻略清单已就绪，请核对后出图"
                 return
@@ -9567,7 +10542,7 @@ def api_ops_today_generate():
         notice = _today_edit_notice(topic["summary_id"], channel)
         if notice:
             return jsonify({"error": notice["message"], "edit_required": True}), 409
-    return _queue_today(topic, channel, board["today"], selection)
+    return _queue_today(topic, channel, board["today"], selection, auto_render=bool(data.get("auto_render")))
 
 
 @app.route("/api/ops/today/custom", methods=["GET", "POST"])
@@ -9605,10 +10580,10 @@ def api_ops_today_custom():
     task = plan_tasks.find_task(DB_PATH, key, channel, "guide") or {}
     topic = ops_today.standalone_topic(key, theme, [ranked[i] for i in ids], "自定义选题",
                                        custom=True, summary_id=task.get("summary_id"))
-    return _queue_today(topic, channel, plan_series.cn_now().date().isoformat(), None)
+    return _queue_today(topic, channel, plan_series.cn_now().date().isoformat(), None, auto_render=bool(data.get("auto_render")))
 
 
-def _queue_today(topic, channel, day, selection):
+def _queue_today(topic, channel, day, selection, *, auto_render=False):
     slot_key = topic["slot_key"]
     with _today_lock:
         current = _today_jobs.get((channel, slot_key))
@@ -9619,17 +10594,63 @@ def _queue_today(topic, channel, day, selection):
         job = {"slot_key": slot_key, "topic": topic, "date": day,
                "running": True, "summary_id": topic["summary_id"],
                "progress": "准备待审稿", "error": "", "finished_at": "",
-               "supplement_selection": selection}
+               "supplement_selection": selection, "auto_render": auto_render}
         _today_jobs[(channel, slot_key)] = job
         threading.Thread(target=_today_run, args=(job, channel), daemon=True).start()
     return jsonify({"status": "started"}), 202
 
 
 
+WEB_INSTANCE_LOCK = OUTPUT_DIR / ".web_instance.lock"
+_WEB_LOCK_FH = None
+
+
+def _web_port_busy(port: int = 15801) -> bool:
+    """15801 上已经有人监听了吗（启停脚本会先问这一句，避免起第二个实例）。"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.4)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    finally:
+        s.close()
+
+
+def _acquire_web_lock() -> bool:
+    """进程级单例：拿不到锁说明已有工作台在跑。
+
+    为什么必须有这一道（2026-11-26 查出来的）：launchd 的 KeepAlive 会在进程退出后重启，
+    而手工 `nohup` 起的实例正占着 15801 —— launchd 那个启动即撞端口退出（退出码 1），
+    15 秒后又来一次，err.log 累计了 26,304 次 "Address already in use"、runs=11738。
+    拿到锁的实例才允许继续；拿不到的直接退出 0，launchd 判定"成功退出"就不再重试。
+    """
+    global _WEB_LOCK_FH
+    import fcntl
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        fh = open(str(WEB_INSTANCE_LOCK), "w")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    _WEB_LOCK_FH = fh        # 保活到进程结束，flock 跟着释放
+    return True
+
+
 if __name__ == "__main__":
     print(f"🎬 video2text Web 面板")
     print(f"   Excel: {EXCEL_PATH}")
     print(f"   启动: http://127.0.0.1:15801")
+    # 这两道闸必须在任何启动副作用（定时器/续跑/注册）之前：重复实例如果先跑了这些，
+    # 端口冲突退出前的副作用会跟着重复一遍。
+    if not _acquire_web_lock():
+        print("   [启动] 已有工作台实例在跑（进程锁被占用），本次退出（退出码 0，launchd 不再重试）",
+              flush=True)
+        sys.exit(0)
+    if _web_port_busy(15801):
+        print("   [启动] 15801 已被其他进程占用（多半是手工 nohup 的实例），"
+              "本次退出（退出码 0，避免 launchd 每 15 秒重启一次）", flush=True)
+        sys.exit(0)
+
     # 启动时幂等回填 author_sec_uid（按订阅作者名匹配存量视频；已填的不动）。
     # 顺带一件必须留着的事：这一句会开一次读写连接、把库结构（建表 + 补列）迁到位。
     # 读接口现在走 content_store.open_readonly()，只读连接不会自己补列，
@@ -9671,6 +10692,12 @@ if __name__ == "__main__":
     # 11-02 那天我为了改代码重启过一次工作台，正好压在一趟转写上——那种丢法必须由这里兜住。
     # 不在夜里窗口内时它只会念一句"留着等夜里"，不会白天起来抢 CPU。
     try:
+        _resumed = _bili_resume_interrupted()
+        if _resumed:
+            print("   [启动] %s" % _resumed, flush=True)
+    except Exception as _e:
+        print(f"   [启动] 续跑被打断的 B 站作业失败（不影响下面按队列续跑）：{_e}")
+    try:
         _resume = _bili_chain_flush()
         if _resume:
             print("   [启动] %s" % _resume, flush=True)
@@ -9693,4 +10720,16 @@ if __name__ == "__main__":
         _start_planmatch()
     except Exception as _e:
         print(f"   [启动] 夜间匹配启动失败（页面手动匹配不受影响）：{_e}")
-    app.run(host="127.0.0.1", port=15801, debug=False)
+    try:
+        app.run(host="127.0.0.1", port=15801, debug=False)
+    except SystemExit as _e:
+        # werkzeug 撞端口时是 sys.exit(1)；改成 0，launchd 的 KeepAlive（SuccessfulExit=false）
+        # 就不会再 15 秒一次地重启，避免把 err.log 刷成 26,304 行那种循环。
+        if getattr(_e, "code", 1) not in (0, None):
+            print("   [启动] 端口被占用，已按退出码 0 结束（launchd 不再重试）；"
+                  "请先停掉占用 15801 的那个进程", flush=True)
+            sys.exit(0)
+        raise
+    except OSError as _e:
+        print("   [启动] %s；按退出码 0 结束，避免重启循环" % _e, flush=True)
+        sys.exit(0)

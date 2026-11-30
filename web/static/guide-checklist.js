@@ -92,7 +92,7 @@ function pkChecklistReset() {
   pkChecklistEpoch++;
   pkChecklistSheet = null;
   pkChecklistRecommendation = null;
-  document.getElementById('pk-checklist-format').value = 'classic';
+  document.getElementById('pk-checklist-format').value = 'reading';
   pkSetWorkflow('auto');
   document.querySelector('.pk-more-tools').open = false;
   pkFrameReset();
@@ -475,17 +475,20 @@ function pkFrameShow(data) {
   pkUpdateChecklistFooter();
   const host = document.getElementById('pk-frame-assignments');
   document.getElementById('pk-frame-previews').replaceChildren();
-  const page = data.pages.find(p => p.key === pkFramePageKey) || data.pages[0];
+  const allPages = (data.cover ? [data.cover] : []).concat(data.pages || []);
+  const page = allPages.find(p => p.key === pkFramePageKey) || allPages[0];
   if (!page) return;
   pkFramePageKey = page.key;
+  const isCover = page.key === '__cover__';
 
   const chooser = document.createElement('select');
   chooser.setAttribute('aria-label', '配图页面');
-  for (const p of data.pages) {
+  for (const p of allPages) {
     const state = p.stale ? '需重新确认' : p.selected ?
-      (p.selected.basis ? '已确认 ' + (p.candidates.find(f => f.id === p.selected.id) || {}).time : '待补使用依据')
+      (p.selected.basis ? '已配图 ' + ((p.candidates.find(f => f.id === p.selected.id) || {}).time || '') : '已选关键帧')
       : (p.visual === 'asset' ? '本地图标／原画' : '纯文字信息页');
-    chooser.append(new Option('第 ' + p.page + ' 页 · ' + p.title + ' · ' + state, p.key));
+    const prefix = p.key === '__cover__' ? '封面 · ' + String(p.title || '').replace(/^封面\s*·\s*/, '') : ('第 ' + p.page + ' 页 · ' + p.title);
+    chooser.append(new Option(prefix + ' · ' + state, p.key));
   }
   chooser.value = page.key;
   chooser.addEventListener('change', () => {
@@ -569,7 +572,8 @@ function pkFrameShow(data) {
 
   function selectFrame(reset) {
     const frame = page.candidates.find(item => item.id === frameChoice());
-    anchor.hidden = usage.hidden = basis.hidden = info.hidden = !frame;
+    anchor.hidden = usage.hidden = isCover || !frame;
+    basis.hidden = info.hidden = !frame;
     info.replaceChildren();
     if (frame) {
       const figure = document.createElement('img');
@@ -612,12 +616,13 @@ function pkFrameShow(data) {
         info.append(' · ', source);
       }
       if (reset) {
-        anchor.value = frame.anchor || (page.labels.length === 1 ? page.labels[0] : '');
+        anchor.value = frame.anchor || (page.labels.length ? page.labels[0] : '');
         usage.value = frame.anchor ? 'evidence' : 'scene';
-        basisInput.value = '';
+        basisInput.value = (frame.anchor ? '视频实图' : '视频原片画面') + '（' + (frame.time || '已审关键帧') + '）';
       }
+      if (!anchor.value && page.labels.length) anchor.value = page.labels[0];
     }
-    confirm.textContent = frame ? '确认用在第 ' + page.page + ' 页' : '保存本页画面方案';
+    confirm.textContent = frame ? (isCover ? '确认用在封面' : '确认用在第 ' + page.page + ' 页') : (isCover ? '保存封面画面方案' : '保存本页画面方案');
   }
   function markDirty() {
     pkFrameDirty = true;
@@ -844,4 +849,38 @@ function pkOpenFrameCrop(frame, previous, applyCrop) {
   };
   img.onerror = () => { error.textContent = '画面读取失败，请关闭后重新选择。'; };
   img.src = frame.url;
+}
+
+async function pkChecklistAutoRender() {
+  if (!_pkId) return;
+  const btn = document.getElementById('pk-auto-render');
+  const btn2 = document.getElementById('pk-checklist-auto');
+  const kindEl = document.getElementById('pk-checklist-kind');
+  const fmtEl = document.getElementById('pk-checklist-format');
+  const wechatEl = document.getElementById('pk-also-wechat');
+  const kind = (kindEl && !document.getElementById('pk-checklist').hidden && kindEl.value) ? kindEl.value : 'auto';
+  const panelHidden = !document.getElementById('pk-checklist') || document.getElementById('pk-checklist').hidden;
+  const reading = panelHidden ? true : (!fmtEl || fmtEl.value !== 'classic');
+  const buttons = [btn, btn2].filter(Boolean);
+  buttons.forEach(b => { b.disabled = true; });
+  try {
+    const resp = await fetch('/api/poster/checklist/' + encodeURIComponent(_pkId) + '/auto-render', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        kind,
+        channel: typeof _pkChannel === 'string' ? _pkChannel : 'toutiao',
+        reading,
+        also_wechat: Boolean(wechatEl && wechatEl.checked),
+      }),
+    });
+    const result = await resp.json().catch(() => ({}));
+    if (!resp.ok || result.error) throw new Error(result.error || ('请求失败（' + resp.status + '）'));
+    pollPoster('poster', result.task_id);
+  } catch (error) {
+    const box = document.getElementById('pk-result');
+    if (box) box.innerHTML = '<div class="pk-verify fail">✗ ' + esc(error.message || String(error)) + '</div>';
+  } finally {
+    buttons.forEach(b => { b.disabled = false; });
+  }
 }
