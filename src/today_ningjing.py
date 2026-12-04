@@ -18,7 +18,8 @@ import pathlib
 import re
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from functools import lru_cache
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import ningjing_studio
 
@@ -1144,14 +1145,149 @@ def _clean_author_note_text(note: str) -> str:
     return s.strip()
 
 
+try:
+    from pypinyin import lazy_pinyin as _lazy_pinyin, Style as _PyStyle
+except Exception:
+    _lazy_pinyin = None
+
+
+@lru_cache(maxsize=4096)
+def _char_py(ch: str) -> str:
+    if _lazy_pinyin is None:
+        return ""
+    try:
+        return _lazy_pinyin(ch, style=_PyStyle.NORMAL)[0]
+    except Exception:
+        return ""
+
+
+@lru_cache(maxsize=4)
+def _official_name_index(app_root_str: str) -> Dict[str, Any]:
+    """真源官方专名索引（副本/区域/团本/套装/技能/物品/职业），供生成后内容级错写扫描。"""
+    root = pathlib.Path(app_root_str)
+    names: set = set()
+    item_names: set = set()
+    ids: set = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("nameCn", "name", "titleCn", "title", "zoneCn") and isinstance(v, str) and 2 <= len(v.strip()) <= 12:
+                    names.add(v.strip())
+                else:
+                    _walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                _walk(x)
+
+    for rel in ("data/dungeons.json", "data/raid-launch.json", "data/bis.json", "data/spells.json"):
+        try:
+            _walk(json.loads((root / rel).read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    try:
+        for it in json.loads((root / "data/items.json").read_text(encoding="utf-8")).get("items") or []:
+            nm = str(it.get("name") or "").strip()
+            if len(nm) >= 2:
+                names.add(nm)
+                item_names.add(nm)
+            if it.get("id") is not None:
+                ids.add(str(it["id"]))
+    except Exception:
+        pass
+    for tpl in VERIFIED_CLIENT_ITEMS:
+        nm = str(tpl.get("name") or "").strip()
+        if nm:
+            names.add(nm)
+            item_names.add(nm)
+        ids.add(str(tpl.get("id") or ""))
+    try:
+        from . import term_glossary
+        names.update(term_glossary.WOW_CLASSES.keys())
+        # 词库是人工确认过的官方正名清单：真源库滞后时（如 Mac 克隆未同步新团本）兜底供扫描与核验
+        for grp in term_glossary.load().get("groups") or []:
+            for t in grp.get("terms") or []:
+                t = str(t).strip()
+                if 2 <= len(t) <= 12:
+                    names.add(t)
+                    item_names.add(t)
+            for ob in grp.get("observed") or []:
+                c = str(ob.get("correct") or "").strip()
+                if 2 <= len(c) <= 12:
+                    names.add(c)
+                    item_names.add(c)
+    except Exception:
+        pass
+    names.discard("")
+    prefixes = {nm[:k] for nm in names for k in range(2, len(nm))}
+    return {"names": sorted(names), "name_set": names, "item_names": item_names, "ids": ids, "prefixes": prefixes}
+
+
+# 常见合法同音词（本身是正常汉语词，绝不能当错写拦下）
+_LEGIT_WORDS = frozenset((
+    "回复", "必须", "必需", "反应", "反映", "权力", "权利", "公式", "公事", "工事", "攻势",
+    "截止", "截至", "制定", "制订", "变换", "变幻", "简洁", "简捷", "化妆", "化装",
+    "年轻", "年青", "交代", "交待", "厉害", "利害", "品味", "品位", "启事", "启示",
+    "审查", "审察", "树立", "竖立", "停止", "停滞", "委屈", "委曲", "消失", "消逝",
+    "修养", "休养", "需要", "须要", "震动", "振动", "终身", "终生", "蔓延", "漫延",
+    "牟取", "谋取", "溶化", "融化", "熔化", "退化", "蜕化", "水力", "水利", "期中", "期终",
+))
+# 差异字若是虚词/常用副词，说明窗口跨了词边界（如「海加尔与」），不是错写
+_FUNC_CHARS = frozenset("与和及或的了是在有等而并且之其每各另别没不很最更再又也都会能可要")
+
+
+def _scan_name_typos(blob: str, names: List[str], name_set: set, prefixes: Optional[set] = None) -> List[Tuple[str, str]]:
+    """扫描与官方专名同长度、逐位同音（或 >=4 字仅一字之差）的疑似错写窗口。
+
+    不依赖已知错字表：任何新出现的同音错听/OCR 错字，只要与真源官方名构成
+    同音替换关系就会被拦下，交给修复轮按官方正名统一改正。
+    精度护栏：合法同音词白名单、虚词跨边界护栏、官方名更长前缀（合法简称）保护。
+    """
+    prefixes = prefixes or set()
+    grams = {blob[i:i + 2] for i in range(len(blob) - 1)}
+    chars = set(blob)
+    out: List[Tuple[str, str]] = []
+    seen: set = set()
+    for nm in names:
+        L = len(nm)
+        if L < 2:
+            continue
+        if L == 2:
+            if nm[0] not in chars and nm[1] not in chars:
+                continue
+        elif not any(nm[i:i + 2] in grams for i in range(L - 1)):
+            continue
+        for i in range(len(blob) - L + 1):
+            w = blob[i:i + L]
+            if w == nm or w in seen or w in name_set or w in prefixes or w in _LEGIT_WORDS:
+                continue
+            diff = [j for j in range(L) if w[j] != nm[j]]
+            if not diff:
+                continue
+            if any(w[j] in _FUNC_CHARS for j in diff):
+                continue
+            if len(diff) == 1 and L >= 4:
+                ok = True
+            else:
+                ok = all(_char_py(w[j]) and _char_py(w[j]) == _char_py(nm[j]) for j in diff)
+            if ok:
+                seen.add(w)
+                out.append((w, nm))
+    return out
+
+
 def _audit_generated_article(
     parsed: Dict[str, Any],
     *,
     topic_title: str,
     is_nga_any: bool,
     web_dom: str = "paoben.top",
+    app_root: Optional[pathlib.Path] = None,
+    kb_tags: Optional[List[str]] = None,
+    keyword_reply: str = "",
 ) -> List[str]:
-    """每次生成后自动核对事实红线、图卡数量、搜一搜 SEO 与纯净合规，返回问题列表（空即通过）。"""
+    """每次生成后拿本篇内容做体检：事实红线、图卡数量、SEO、纯净合规，
+    以及内容级检查（专名同音错写扫描、装备真源实装核验、结尾主题一致性、封面行宽），返回问题列表（空即通过）。"""
     issues: List[str] = []
     title = str(parsed.get("title") or "").strip()
     seo_digest = str(parsed.get("seo_digest") or "").strip()
@@ -1211,6 +1347,40 @@ def _audit_generated_article(
     if hit_cliches:
         issues.append(f"出现禁止使用的 AI 套话（{'、'.join(hit_cliches)}），请改为自然实在的玩家口吻")
 
+    # 3d. 内容级专名错写扫描：对真源官方名做同音/近形窗口比对，覆盖词库之外的新错字
+    if app_root is not None:
+        idx = _official_name_index(str(app_root))
+        for w, nm in _scan_name_typos(all_blob, idx["names"], idx["name_set"], idx["prefixes"])[:8]:
+            issues.append(f"疑似专名错写：「{w}」与官方正名「{nm}」同音/近形，请核对真源库后全文统一改为「{nm}」")
+        # 3e. 装备 Tooltip 真源实装核验：模型编造或错写的 ID/名称一律拦下
+        for c in cards:
+            for tt in (c.get("item_tooltips") or []):
+                if not isinstance(tt, dict):
+                    continue
+                iid = str(tt.get("id") or "").strip()
+                nm = str(tt.get("name") or "").strip()
+                if (iid and iid in idx["ids"]) or (nm and nm in idx["item_names"]):
+                    continue
+                issues.append(f"装备「{nm}」（ID {iid or '无'}）不在真源 items.json 与已确认正名清单，请核对官方 ID/名称或删除该 tooltip")
+
+    # 3f. 结尾与标题主题一致性：顺手提醒/互动结尾必须落在本篇主题或知识库关键词上
+    ending = "\n".join([str(parsed.get("author_note") or "")] + [str(x) for x in (parsed.get("closing_lines") or [])])
+    if ending.strip():
+        bridge = {title[i:i + 2] for i in range(len(title) - 1)}
+        bridge.update(str(t) for t in (kb_tags or []))
+        if keyword_reply:
+            bridge.add(str(keyword_reply))
+        if not any(b and b in ending for b in bridge):
+            issues.append("结尾（author_note/closing_lines）与标题主题脱节：请围绕本篇标题主题与关键词重写顺手提醒与互动结尾，严禁塞入无关话题")
+
+    # 3g. 封面单行标题宽度：1:1 裁切安全带 720px / 58px 字号约容 12 字
+    cov = parsed.get("cover") or {}
+    if isinstance(cov, dict):
+        for k in ("title_line1", "title_line2"):
+            ln = str(cov.get(k) or "")
+            if len(ln) > 12:
+                issues.append(f"封面 {k} 超 12 字（{len(ln)} 字），会在 1:1 缩略图裁切带内换行溢出，请精简或拆行")
+
     return issues
 
 
@@ -1233,7 +1403,7 @@ def _repair_generated_json(
 {issue_txt}
 {kb_txt}{db_txt}
 【修正要求】：
-1. 逐条彻底修掉上面列出的所有事实错误、图卡缺失、SEO 主词位置或合规问题；
+1. 逐条彻底修掉上面列出的所有事实错误、专名错写、图卡缺失、SEO 主词位置或合规问题；疑似专名错写一律以真源官方正名为准全文统一替换；
 2. 保持原 JSON 全部顶层字段结构完整（`title`, `seo_keyword`, `seo_synonyms`, `seo_digest`, `column_name`, `hero_hint`, `lead_text`, `cover`, `cards`, `prose_sections`, `author_note`, `closing_lines`, `footnote`, `caption_text`）；
 3. `cards` 必须有 3~4 张不同版式的完整信息卡且与 `prose_sections`（`card_index: 1..N`）严格一一对应，每个卡片组件严格遵守对象数组/对象格式；
 4. `author_note` 直接写内容，不要以「老张实测批注：」开头；严禁偏题硬塞无关内容；
@@ -1251,7 +1421,13 @@ def _repair_generated_json(
     if ai_config.get("editorial"):
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
     resp = client.chat.completions.create(**kwargs)
-    repaired = _parse_llm_json(resp.choices[0].message.content or "")
+    raw_repaired = resp.choices[0].message.content or ""
+    try:
+        from . import term_glossary
+        raw_repaired = term_glossary.normalize_wow(raw_repaired, raw_repaired)
+    except Exception:
+        pass
+    repaired = _parse_llm_json(raw_repaired)
     return repaired if (repaired and repaired.get("cards") and repaired.get("prose_sections")) else parsed
 
 
@@ -1400,14 +1576,24 @@ def generate_pack_from_today_topic(
     if not parsed or not parsed.get("cards") or not parsed.get("prose_sections"):
         raise RuntimeError("模型未能输出有效结构化 JSON，请重试。")
 
-    # 自动事实、SEO、图卡完整性与纯净合规质检（发现问题立刻做 1 次精准校对修复）
+    # 内容级质检闭环：拿本篇内容对真源数据/主题一致性体检，发现问题即修、修完复检，最多 3 轮
     _web_dom_chk = ningjing_studio._resolve_web_domain() if hasattr(ningjing_studio, "_resolve_web_domain") else "paoben.top"
-    audit_issues = _audit_generated_article(
-        parsed, topic_title=gathered["title"], is_nga_any=is_nga_any, web_dom=_web_dom_chk
+    _kb_tags = [str(t) for t in ((author_kb["entries"][0].get("tags") if author_kb["entries"] else []) or [])]
+    _audit_kw = dict(
+        topic_title=gathered["title"],
+        is_nga_any=is_nga_any,
+        web_dom=_web_dom_chk,
+        app_root=app_root,
+        kb_tags=_kb_tags,
+        keyword_reply=author_kb["keyword_reply"],
     )
+    audit_issues = _audit_generated_article(parsed, **_audit_kw)
+    initial_issues = list(audit_issues)
     audit_repaired = False
-    if audit_issues:
-        _prog(f"自动质检发现 {len(audit_issues)} 处事实/SEO/图卡问题，正在校对修复...")
+    audit_passes = 0
+    while audit_issues and audit_passes < 3:
+        audit_passes += 1
+        _prog(f"自动质检发现 {len(audit_issues)} 处内容问题，第 {audit_passes}/3 轮校对修复...")
         try:
             parsed = _repair_generated_json(
                 client,
@@ -1419,14 +1605,14 @@ def generate_pack_from_today_topic(
             )
             audit_repaired = True
         except Exception:
-            pass
-    final_audit_issues = _audit_generated_article(
-        parsed, topic_title=gathered["title"], is_nga_any=is_nga_any, web_dom=_web_dom_chk
-    )
+            break
+        audit_issues = _audit_generated_article(parsed, **_audit_kw)
+    final_audit_issues = audit_issues
     quality_audit = {
         "passed": len(final_audit_issues) == 0,
         "repaired": audit_repaired,
-        "initial_issues": audit_issues,
+        "passes": audit_passes,
+        "initial_issues": initial_issues,
         "remaining_issues": final_audit_issues,
     }
 
