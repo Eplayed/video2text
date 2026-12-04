@@ -116,6 +116,8 @@
                   <span class="njp-badge gold">${h(themeLabel)}</span>
                   ${pk.column_name ? `<span class="njp-badge">${h(pk.column_name)}</span>` : ''}
                   ${pk.generated_at ? `<span class="njp-badge">🕒 ${h(String(pk.generated_at).replace('T',' ').slice(5,16))}</span>` : ''}
+                  ${pk.wechat_promo_mode === 'clean' ? '<span class="njp-badge ok">纯净破冰</span>' : (pk.wechat_promo_mode === 'native_mp' ? '<span class="njp-badge">原生小程序</span>' : '<span class="njp-badge">旧版策略</span>')}
+                  ${pk.seo_keyword ? `<span class="njp-badge">🔍 ${h(pk.seo_keyword)}</span>` : ''}
                   ${rec}${tbs}
                 </div>
               </div>
@@ -124,6 +126,7 @@
                 <a class="btn sm" style="text-decoration:none" href="/media/ningjing/${encodeURIComponent(pk.pack_id)}/${h(pk.wechat_article_html || 'wechat/article.html')}" target="_blank">👁 预览公众号长文</a>
                 <a class="btn ghost sm" style="text-decoration:none" href="/ningjing/carousel/${encodeURIComponent(pk.pack_id)}" target="_blank">📝 小绿书/头条配文</a>
                 <a class="btn ghost sm" style="text-decoration:none" href="/api/ningjing/download_carousel_zip/${encodeURIComponent(pk.pack_id)}">📦 下载图包ZIP</a>
+                <button class="btn ghost sm" onclick="window.njpRegenPack('${h(pk.pack_id)}', this)">🔄 按最新策略重生成</button>
                 <button class="btn ghost sm" onclick="window.njpPromptTalent('${h(pk.pack_id)}','','')">🎯 嵌入模拟器天赋</button>
               </div>
             </div>
@@ -163,7 +166,7 @@
     }
   };
 
-  window.njpPushDraft = async function (packId, btn) {
+  window.njpPushDraft = async function (packId, btn, force = false) {
     const oldTxt = btn.textContent;
     btn.disabled = true;
     btn.textContent = '⏳ 上传图片并推送草稿箱…';
@@ -171,10 +174,17 @@
       const r = await fetch('/api/ningjing/push_wechat_draft', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pack_id: packId }),
+        body: JSON.stringify({ pack_id: packId, force: Boolean(force) }),
       });
       const d = await r.json();
-      if (!d.ok) {
+      if (!d.ok && d.duplicate && !force) {
+        btn.disabled = false;
+        btn.textContent = oldTxt;
+        if (window.confirm('⚠️ 防重复推送拦截：\n' + (d.error || '该图包已推过草稿箱') + '\n\n点击「确定」原地覆盖更新原草稿（不新建重复草稿），点击「取消」放弃。')) {
+          return await window.njpPushDraft(packId, btn, true);
+        }
+        return;
+      } else if (!d.ok) {
         alert('推送失败：' + (d.error || '未知错误'));
         btn.textContent = oldTxt;
       } else {
@@ -207,6 +217,61 @@
       }
     } catch (e) {
       alert('请求失败：' + e.message);
+    }
+  };
+
+  window.njpRegenPack = async function (packId, btn) {
+    if (!window.confirm('确定按最新策略（纯净破冰 + 搜一搜SEO + 实测批注）重新生成该图包吗？\n（生成约需 30~45 秒，生成后置顶列表第一条）')) return;
+    const oldTxt = btn.textContent;
+    const st = document.getElementById('njp-status');
+    btn.disabled = true;
+    btn.textContent = '⏳ 提交重生成…';
+    if (st) st.textContent = '⏳ 正在按最新策略重新生成 ' + packId + ' …';
+    try {
+      const r = await fetch('/api/ningjing/regenerate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pack_id: packId }),
+      });
+      const d = await r.json();
+      if (!d.ok) throw new Error(d.error || '提交失败');
+      if (d.sync) {
+        if (st) st.textContent = '✅ 已按最新策略重生成：' + (d.manifest && d.manifest.title || packId);
+        await window.loadNingjingPanel();
+        return;
+      }
+      const jobId = d.job_id;
+      const timer = setInterval(async () => {
+        try {
+          const jr = await (await fetch('/api/ningjing/job/' + encodeURIComponent(jobId), { cache: 'no-store' })).json();
+          if (jr.progress && jr.running) {
+            btn.textContent = '⏳ ' + jr.progress.slice(0, 12);
+            if (st) st.textContent = '⏳ ' + jr.progress;
+          }
+          if (!jr.running) {
+            clearInterval(timer);
+            btn.disabled = false;
+            btn.textContent = oldTxt;
+            if (jr.error) {
+              if (st) st.textContent = '❌ 重生成失败：' + jr.error;
+              alert('重生成失败：' + jr.error);
+            } else {
+              if (st) st.textContent = '✅ 已按最新策略重生成完成：' + (jr.manifest && jr.manifest.title || '');
+              await window.loadNingjingPanel();
+            }
+          }
+        } catch (e) {
+          clearInterval(timer);
+          btn.disabled = false;
+          btn.textContent = oldTxt;
+          if (st) st.textContent = '❌ 查询状态失败：' + e.message;
+        }
+      }, 2000);
+    } catch (e) {
+      if (st) st.textContent = '❌ 重生成失败：' + e.message;
+      alert('重生成失败：' + e.message);
+      btn.disabled = false;
+      btn.textContent = oldTxt;
     }
   };
 })();

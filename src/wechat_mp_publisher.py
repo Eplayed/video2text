@@ -383,10 +383,21 @@ def push_article_dir_to_draft(
         raise WechatMPError(f"未找到公众号排版文件：{article_html}")
 
     parsed_title, parsed_digest, body_html = _extract_article_parts(article_html)
+    manifest_doc: Dict[str, Any] = {}
+    manifest_path = wechat_dir.parent / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            manifest_doc = {}
+    seo_digest = str(manifest_doc.get("seo_digest") or "").strip()
+    seo_keyword = str(manifest_doc.get("seo_keyword") or "").strip()
+
     final_title = smart_trim_title(title or parsed_title, WECHAT_ARTICLE_TITLE_MAX)
     short_title = make_short_title(final_title, WECHAT_SHORT_TITLE_MAX)
     final_author = author.strip()[:8]
-    final_digest = (digest or parsed_digest).strip()[:120]
+    raw_digest = (digest or seo_digest or parsed_digest).strip()
+    final_digest = smart_trim_title(raw_digest, 120) if len(raw_digest) > 120 else raw_digest
     pack_id = wechat_dir.parent.name
     title_key = _normalize_title_key(final_title)
     content_sha1 = hashlib.sha1(
@@ -531,6 +542,8 @@ def push_article_dir_to_draft(
         "media_id": draft_media_id,
         "title": final_title,
         "short_title": short_title,
+        "digest": final_digest,
+        "seo_keyword": seo_keyword,
         "title_key": title_key,
         "content_sha1": content_sha1,
         "author": final_author,
@@ -554,3 +567,4 @@ def push_article_dir_to_draft(
         },
     )
     return receipt
+

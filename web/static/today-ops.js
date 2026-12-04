@@ -2,6 +2,13 @@
   const panel = document.getElementById('today-ops');
   const picker = document.getElementById('today-channel');
   const list = document.getElementById('today-topics');
+  const ngaSection = document.getElementById('today-nga-section');
+  const ngaList = document.getElementById('today-nga-topics');
+  const ngaMeta = document.getElementById('today-nga-meta');
+  const qaSection = document.getElementById('today-qa-section');
+  const qaList = document.getElementById('today-qa-topics');
+  const qaMeta = document.getElementById('today-qa-meta');
+  const restoreBtn = document.getElementById('today-restore-dismissed');
   const sources = document.getElementById('today-sources');
   const existing = document.getElementById('today-existing');
   const existingList = document.getElementById('today-existing-list');
@@ -104,6 +111,9 @@
         summary_id: topic.summary_id || (topic.job || {}).summary_id || null,
         video_ids: (topic.materials || []).map(m => m.video_id).filter(Boolean),
         supplement_ids: sel.supplement_ids || [],
+        source_kind: topic.source_kind || '',
+        nga_threads: topic.nga_threads || [],
+        seo_keyword: topic.seo_keyword || '',
       };
       const startRes = await json('/api/ningjing/from_today', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -114,8 +124,10 @@
       njActiveSlots.set(topic.slot_key, jobId);
       const timer = setInterval(async () => {
         try {
-          const jr = await json('/api/ningjing/job/' + encodeURIComponent(jobId));
-          if (statusEl && jr.progress) statusEl.textContent = '⏳ ' + jr.progress;
+          const resp = await fetch('/api/ningjing/job/' + encodeURIComponent(jobId), {cache: 'no-store'});
+          const jr = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(jr.error || ('查询任务失败（' + resp.status + '）'));
+          if (statusEl && jr.progress && jr.running) statusEl.textContent = '⏳ ' + jr.progress;
           if (!jr.running) {
             clearInterval(timer);
             njActiveSlots.delete(topic.slot_key);
@@ -134,6 +146,10 @@
         } catch (e) {
           clearInterval(timer);
           njActiveSlots.delete(topic.slot_key);
+          if (statusEl) {
+            statusEl.className = 'today-error';
+            statusEl.textContent = '宁静风生成失败：' + errorMessage(e);
+          }
           btn.disabled = false;
           btn.textContent = '📘 重试宁静风';
         }
@@ -304,9 +320,196 @@
     }};
   }
 
+  async function dismissTopic(topic, btn) {
+    if (!topic || !topic.slot_key) return;
+    btn.disabled = true;
+    btn.textContent = '跳过中…';
+    try {
+      await json('/api/ops/today/dismiss', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({slot_key: topic.slot_key, title: topic.title || ''}),
+      });
+      await load();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '跳过';
+      context.textContent = '跳过失败：' + errorMessage(err);
+    }
+  }
+
+  function renderNgaTopics(topics, data) {
+    if (!ngaSection || !ngaList) return;
+    if (!topics || !topics.length) {
+      ngaSection.hidden = true;
+      ngaList.replaceChildren();
+      return;
+    }
+    ngaSection.hidden = false;
+    if (ngaMeta) ngaMeta.textContent = topics.length + ' 个热点议题';
+    ngaList.replaceChildren();
+    for (const topic of topics) {
+      const card = document.createElement('article');
+      card.className = 'today-card today-card-nga';
+      card.dataset.slot = topic.slot_key;
+      const head = document.createElement('header');
+      if (topic.debate_tag) head.append(text('span', topic.debate_tag, 'today-tier today-tier-a'));
+      const heatLabel = topic.thread_count > 1
+        ? ('💬 共 ' + topic.total_replies + ' 回复 · ' + topic.thread_count + ' 帖')
+        : ('💬 ' + topic.total_replies + ' 回复');
+      head.append(text('span', heatLabel, 'today-nga-heat'));
+      head.append(text('h3', topic.title), text('span', topic.latest_date || topic.stage || '社区热议', 'today-tag'));
+      card.append(head);
+      if (topic.publish_advice) {
+        card.append(text('p', '📣 分发策略：' + topic.publish_advice
+          + (topic.short_title ? (' ｜ 小绿书短标题（' + topic.short_title.length + '字）：' + topic.short_title) : ''), 'today-advice'));
+      }
+      card.append(text('p', topic.reason || '', 'today-reason'));
+      if (Array.isArray(topic.nga_threads) && topic.nga_threads.length) {
+        const ul = document.createElement('ul');
+        ul.className = 'today-nga-threads';
+        for (const th of topic.nga_threads) {
+          const li = document.createElement('li');
+          li.append(text('span', '💬 ' + (th.replies || 0) + ' 回', 'today-nga-rep'));
+          li.append(text('span', th.subject || ''));
+          if (th.date) li.append(text('span', th.date, 'today-tag'));
+          if (th.url) {
+            const a = document.createElement('a');
+            a.href = th.url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.className = 'today-nga-ext';
+            a.textContent = '原帖↗';
+            li.append(a);
+          }
+          ul.append(li);
+        }
+        card.append(ul);
+      }
+      if (Array.isArray(topic.related_videos) && topic.related_videos.length) {
+        const rv = document.createElement('p');
+        rv.className = 'today-reason';
+        rv.textContent = '📎 关联参考：' + topic.related_videos.map(v => v.title + '（' + v.sheet + '）').join('；');
+        card.append(rv);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'today-actions';
+      const njStatus = document.createElement('p');
+      njStatus.className = 'today-reason';
+      const njInfo = findNjInfo(topic);
+      const njBtn = button(njInfo ? '🔄 重生宁静风' : '📘 一键生成宁静风', () => {
+        njStatus.hidden = false;
+        startNingjing(topic, data.channel, njBtn, null, njStatus);
+      }, !njInfo);
+      njBtn.style.borderColor = '#C9A45C';
+      actions.append(njBtn);
+      if (njInfo) {
+        const previewBtn = button('👁 宁静排版预览', () => window.open(njInfo.article_html_url, '_blank'), true);
+        const carouselBtn = button('📝 小绿书/头条图文', () => window.open(njInfo.carousel_preview_url || ('/ningjing/carousel/' + encodeURIComponent(njInfo.pack_id)), '_blank'));
+        const pushBtn = button(njInfo.draft_receipt ? '✅ 再推草稿箱' : '🚀 推公众号草稿箱', () => {
+          njStatus.hidden = false;
+          pushNjDraft(njInfo.pack_id, pushBtn, njStatus);
+        });
+        actions.append(previewBtn, carouselBtn, pushBtn);
+        njStatus.textContent = njInfo.draft_receipt
+          ? '📘 宁静风已就绪 · 已推草稿箱（' + njInfo.draft_receipt.pushed_at + '）'
+          : '📘 宁静风图包与公众号排版已就绪：' + njInfo.title;
+      } else {
+        njStatus.hidden = true;
+      }
+      const skipBtn = button('跳过', () => dismissTopic(topic, skipBtn));
+      skipBtn.className = 'btn ghost sm today-skip-btn';
+      actions.append(skipBtn);
+      card.append(actions, njStatus);
+      ngaList.append(card);
+    }
+  }
+
+  function renderQaTopics(topics, data) {
+    if (!qaSection || !qaList) return;
+    if (!topics || !topics.length) {
+      qaSection.hidden = true;
+      qaList.replaceChildren();
+      return;
+    }
+    qaSection.hidden = false;
+    if (qaMeta) qaMeta.textContent = topics.length + ' 个长尾词';
+    qaList.replaceChildren();
+    for (const topic of topics) {
+      const card = document.createElement('article');
+      card.className = 'today-card today-card-qa';
+      card.dataset.slot = topic.slot_key;
+      const head = document.createElement('header');
+      if (topic.qa_category) head.append(text('span', topic.qa_category, 'today-tier today-tier-b'));
+      if (topic.seo_keyword) head.append(text('span', '主词：' + topic.seo_keyword, 'today-qa-kw'));
+      head.append(text('h3', topic.title), text('span', (topic.question_count || 1) + ' 人问过 · ' + (topic.latest_date || ''), 'today-tag'));
+      card.append(head);
+      if (topic.publish_advice) {
+        card.append(text('p', '📣 分发策略：' + topic.publish_advice
+          + (topic.short_title ? (' ｜ 小绿书短标题（' + topic.short_title.length + '字）：' + topic.short_title) : ''), 'today-advice'));
+      }
+      card.append(text('p', topic.reason || '', 'today-reason'));
+      if (Array.isArray(topic.nga_threads) && topic.nga_threads.length) {
+        const ul = document.createElement('ul');
+        ul.className = 'today-nga-threads';
+        for (const th of topic.nga_threads) {
+          const li = document.createElement('li');
+          li.append(text('span', '❓ 提问', 'today-nga-rep'));
+          li.append(text('span', th.subject || ''));
+          if (th.date) li.append(text('span', th.date, 'today-tag'));
+          if (th.url) {
+            const a = document.createElement('a');
+            a.href = th.url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.className = 'today-nga-ext';
+            a.textContent = '原帖↗';
+            li.append(a);
+          }
+          ul.append(li);
+        }
+        card.append(ul);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'today-actions';
+      const njStatus = document.createElement('p');
+      njStatus.className = 'today-reason';
+      const njInfo = findNjInfo(topic);
+      const njBtn = button(njInfo ? '🔄 重生搜一搜攻略' : '📘 一键生成搜一搜攻略', () => {
+        njStatus.hidden = false;
+        startNingjing(topic, data.channel, njBtn, null, njStatus);
+      }, !njInfo);
+      njBtn.style.borderColor = '#3c9d8b';
+      actions.append(njBtn);
+      if (njInfo) {
+        const previewBtn = button('👁 宁静排版预览', () => window.open(njInfo.article_html_url, '_blank'), true);
+        const carouselBtn = button('📝 小绿书/头条图文', () => window.open(njInfo.carousel_preview_url || ('/ningjing/carousel/' + encodeURIComponent(njInfo.pack_id)), '_blank'));
+        const pushBtn = button(njInfo.draft_receipt ? '✅ 再推草稿箱' : '🚀 推公众号草稿箱', () => {
+          njStatus.hidden = false;
+          pushNjDraft(njInfo.pack_id, pushBtn, njStatus);
+        });
+        actions.append(previewBtn, carouselBtn, pushBtn);
+        njStatus.textContent = njInfo.draft_receipt
+          ? '📘 搜一搜攻略已就绪 · 已推草稿箱（' + njInfo.draft_receipt.pushed_at + '）'
+          : '📘 搜一搜攻略与公众号排版已就绪：' + njInfo.title;
+      } else {
+        njStatus.hidden = true;
+      }
+      const skipBtn = button('跳过', () => dismissTopic(topic, skipBtn));
+      skipBtn.className = 'btn ghost sm today-skip-btn';
+      actions.append(skipBtn);
+      card.append(actions, njStatus);
+      qaList.append(card);
+    }
+  }
+
   function render(data) {
+    if (restoreBtn) {
+      const cnt = Number(data.dismissed_count || 0);
+      restoreBtn.hidden = cnt <= 0;
+      restoreBtn.textContent = '恢复已跳过 (' + cnt + ')';
+    }
     if (!data.topics.length) {
-      list.replaceChildren(text('p', '近期没有未做过的新题，可在下方输入话题搜索素材。'));
+      list.replaceChildren(text('p', '近期没有未做过的视频新题，可直接挑下方 NGA 社区热议，或在自定义选题搜索素材。'));
     } else {
       renderTopics(list, data.topics, data);
       if (data.mix_summary) {
@@ -320,6 +523,8 @@
         list.prepend(bar);
       }
     }
+    renderNgaTopics(data.nga_topics || [], data);
+    renderQaTopics(data.nga_qa_topics || [], data);
     existing.hidden = !data.existing.length;
     existing.querySelector('summary').textContent = '待审与在制稿件 · ' + data.existing.length + ' 篇';
     if (busyChannel()) existing.open = true;
@@ -428,6 +633,11 @@
       } else {
         njStatus.hidden = true;
       }
+      if (!topic.summary_id && !job.running && !topic.has_package && !topic.custom) {
+        const skipBtn = button('跳过', () => dismissTopic(topic, skipBtn));
+        skipBtn.className = 'btn ghost sm today-skip-btn';
+        actions.append(skipBtn);
+      }
       card.append(actions, njStatus);
       if (notice) {
         card.append(text('p', notice.message, 'today-reason'));
@@ -493,7 +703,7 @@
       const [data] = await Promise.all([json('/api/ops/today?channel=' + encodeURIComponent(picker.value)), loadNjMap()]);
       if (id !== requestId || currentView !== 'dashboard') return;
       const sameTopics = snapshot && snapshot.channel === data.channel
-        && JSON.stringify([snapshot.topics, snapshot.existing]) === JSON.stringify([data.topics, data.existing]);
+        && JSON.stringify([snapshot.topics, snapshot.nga_topics, snapshot.nga_qa_topics, snapshot.dismissed_count, snapshot.existing]) === JSON.stringify([data.topics, data.nga_topics, data.nga_qa_topics, data.dismissed_count, data.existing]);
       const generationChanged = snapshot && snapshot.generation_enabled !== data.generation_enabled;
       snapshot = data;
       const refreshed = manual ? (sameTopics ? '已刷新 · 当前选题无变化 · ' : '已刷新 · ') : '';
@@ -624,5 +834,21 @@
     load();
   });
   refresh.addEventListener('click', () => load(true));
+  if (restoreBtn) {
+    restoreBtn.addEventListener('click', async () => {
+      restoreBtn.disabled = true;
+      try {
+        await json('/api/ops/today/restore_dismissed', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({}),
+        });
+        await load();
+      } catch (err) {
+        context.textContent = '恢复失败：' + errorMessage(err);
+      } finally {
+        restoreBtn.disabled = false;
+      }
+    });
+  }
   window.loadTodayOps = load;
 })();

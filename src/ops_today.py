@@ -421,3 +421,526 @@ def allocate_ab_topics(topics, total=5, a_ratio=0.7):
         "daily_notify_cap": 1,
     }
     return selected, summary
+
+
+# ─── 2026-11-30 NGA 社区热议（A类高互动/微头条利器）+ 跳过管理 ───
+import glob as _glob
+import json as _json
+import os as _os
+from pathlib import Path as _Path
+
+_DISMISS_FILE = "today_dismissed.json"
+_NGA_DATA_DEFAULT = _os.path.expanduser("~/.nga/data")
+_NGA_BASE_URL = "https://bbs.nga.cn/read.php?tid=%s"
+
+_NGA_NOISE_RE = re.compile(
+    r"招募|公会.*怎么找|收人|招人|找固定|点菜广告|出号|卖号|代练|陪玩|"
+    r"有没有.*插件|监视.*插件|监控.*插件|求.*插件|求.*宏|第一次写宏|"
+    r"萌新求助|求助帮助|多少级可以学|哪里看|哪里有.*公式|网站或者手机软件|"
+    r"生理不适|老显卡|BOSS战能发言|出过多少件紫装|小布尔乔亚|怎么样才能遇到正常队友|"
+    r"护送任务.*弱智|求带|找队友",
+    re.I,
+)
+_NGA_DEBATE_CUE_RE = re.compile(
+    r"争议|风向|为什么|为啥|怎么看|该不该|能不能|凭什么|太烂|恶臭|必死|平衡|"
+    r"数据说话|吐槽|杂谈|G团|金团|ROLL|跨甲|需求|计生|削弱|加强|删除|难度|养老|独狼|原味|互刷|卖水|附魔|交通",
+    re.I,
+)
+_NGA_PREFIX_RE = re.compile(r"^\s*(?:[\[【][^\]】]{1,8}[\]】]\s*|[\]】]\s*)+")
+
+_NGA_CLASS_KEYS = (
+    ("warlock", ("术士", "血转蓝")),
+    ("mage", ("法师", "FS", "卖水")),
+    ("hunter", ("猎人", "LR")),
+    ("paladin", ("圣骑士", "防骑", "FQ", "奶骑", "惩戒")),
+    ("druid", ("德鲁伊", "鸟德", "奶德", "熊坦", "猫德")),
+    ("warrior", ("战士", "防战", "狂暴战", "武器战")),
+    ("priest", ("牧师", "暗牧", "神牧", "戒律")),
+    ("rogue", ("盗贼", "潜行者")),
+    ("shaman", ("萨满", "增强萨", "元素萨", "奶萨")),
+)
+
+
+def _dismiss_path(output_dir):
+    return _Path(output_dir) / _DISMISS_FILE
+
+
+def load_dismissed(output_dir, today=None):
+    """读取尚未过期的已跳过选题映射 {slot_key: {at, title, expires}}。"""
+    day = today or plan_series.cn_now().date().isoformat()
+    path = _dismiss_path(output_dir)
+    if not path.is_file():
+        return {}
+    try:
+        raw = _json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    active = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        exp = str(v.get("expires") or "")
+        if not exp or exp >= day:
+            active[str(k)] = v
+    return active
+
+
+def _save_dismissed(output_dir, data):
+    path = _dismiss_path(output_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(_json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _os.replace(str(tmp), str(path))
+
+
+def dismiss_topic(output_dir, slot_key, title="", ttl_days=7, today=None):
+    day = today or plan_series.cn_now().date().isoformat()
+    active = load_dismissed(output_dir, today=day)
+    exp = (dt.date.fromisoformat(day) + dt.timedelta(days=max(1, int(ttl_days)))).isoformat()
+    active[str(slot_key)] = {
+        "at": plan_series.cn_now().strftime("%Y-%m-%d %H:%M:%S"),
+        "title": str(title or "")[:120],
+        "expires": exp,
+    }
+    _save_dismissed(output_dir, active)
+    return active
+
+
+def restore_dismissed(output_dir, slot_key=""):
+    active = load_dismissed(output_dir)
+    if slot_key:
+        active.pop(str(slot_key), None)
+    else:
+        active = {}
+    _save_dismissed(output_dir, active)
+    return active
+
+
+def _clean_nga_subject(subject):
+    s = _NGA_PREFIX_RE.sub("", str(subject or "")).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _classify_nga_cluster(subject):
+    """把高互动热帖归入清晰的 A 类话题簇，防止 5 条全撞同一个话题（如全都是 G 团）。"""
+    s = _clean_nga_subject(subject)
+    # 1. 装备需求 / 跨甲 / 跨天赋争议（优先于职业，避免鸟德/猎人需装备被拆散）
+    if re.search(r"跨甲|跨天赋|法伤布甲|奶妈布甲|需皮甲|需布甲|全需|职责第一|奶装|输出装|奥兰纳的拥抱.*ROLL|ROLL说", s, re.I):
+        return ("loot-need", "🔥 装备分配争议", "装备分配与跨甲需求争议")
+    # 2. G团 / ROLL团 / 金币经济争议
+    if re.search(r"G团|金团|ROLL团|DKP|RMT|工作室|什么都要G|用G解决|FM.*赚钱|羊皮纸.*FM|卖个水|卖水", s, re.I):
+        if re.search(r"卖个水|卖水|FM.*赚钱|羊皮纸|什么都要G|用G解决", s, re.I) and not re.search(r"G团|金团|ROLL团", s, re.I):
+            return ("econ-service", "🔥 经济/物价热议", "无限服金币生态与玩家服务收费争议")
+        return ("g-raid", "🔥 经济/分配热议", "G团 vs ROLL团激辩：普通玩家拿装与版本体验之争")
+    # 3. 团本难度 / 12.10 开荒风向
+    if re.search(r"团本|海加尔|奥妮克希亚|深穴|黑龙|12月|12\.10|NAXX|副本难度|越难越好|不会简单", s, re.I):
+        return ("raid-diff", "🔥 团本/难度风向", "12.10新团本难度争议：硬核开荒还是亲民体验？")
+    # 4. 战场 / 奥山 / 阵营生态
+    if re.search(r"奥山|战场|互刷|守龙门|交通.*偏爱|真正主城|联盟.*部落|部落.*联盟", s, re.I):
+        return ("bg-faction", "🔥 战场/阵营热议", "奥山战场平衡与联盟/部落体验对比")
+    # 5. 职业节奏与强弱争议（按主职业细分，避免不同职业混成一簇）
+    for ckey, kws in _NGA_CLASS_KEYS:
+        if any(kw in s for kw in kws):
+            return ("class-" + ckey, "🔥 职业节奏/争议", "")
+    # 6. 版本生态 / 养老 / 独狼 / 怀旧定位
+    if re.search(r"养老|独狼|原味|原汁|既要又要|付费转移|沟通好困难|续航困扰|小团体", s, re.I):
+        return ("ecology", "🔥 版本生态热议", "无限服生态热议：独狼、养老与社区节奏探讨")
+    return ("", "", "")
+
+
+def _find_related_db_rows(conn, tids, title_hint, today_str):
+    """查 NGA 帖在 videos 表中的记录 + 近 14 天相关视频/官方公告（辅助核验）。"""
+    nga_rows = []
+    if tids:
+        urls = [_NGA_BASE_URL % tid for tid in tids]
+        ph = ",".join("?" for _ in urls)
+        for r in conn.execute(
+            "SELECT id, title, author, published_at, source_sheet, source_row, source_url, length(trim(transcript)) AS blen"
+            " FROM videos WHERE source_url IN (" + ph + ")",
+            urls,
+        ):
+            nga_rows.append(dict(r))
+
+    # 匹配 1-2 条近 14 天相关的视频/官方蓝贴做辅助参考
+    cutoff = (dt.date.fromisoformat(today_str) - dt.timedelta(days=14)).isoformat()
+    tokens = [tok for tok in re.findall(r"[一-鿿A-Za-z0-9]{2,}", _clean_nga_subject(title_hint))
+              if tok not in ("无限服", "无限", "魔兽", "魔兽世界", "玩家", "大家", "什么", "为什么", "真的", "是不是", "一下", "一个", "还是", "觉得")]
+    tokens = list(dict.fromkeys(tokens))[:8]
+    related_vids = []
+    if tokens:
+        rows = conn.execute(
+            "SELECT id, title, author, published_at, source_sheet, source_row"
+            " FROM videos WHERE source_sheet IN ('暴雪官方', '抖音视频数据', 'B站视频')"
+            " AND published_at >= ? AND length(trim(transcript)) >= 120"
+            " ORDER BY published_at DESC, id DESC LIMIT 120",
+            (cutoff,),
+        ).fetchall()
+        scored = []
+        for r in rows:
+            rt = str(r["title"] or "")
+            hits = [tok for tok in tokens if tok in rt]
+            if len(hits) >= 2 or (len(hits) == 1 and len(hits[0]) >= 3 and r["source_sheet"] == "暴雪官方"):
+                scored.append((len(hits) + (2 if r["source_sheet"] == "暴雪官方" else 0), r["published_at"] or "", dict(r)))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        related_vids = [x[2] for x in scored[:2]]
+    return nga_rows, related_vids
+
+
+def nga_hot_topics(db_path, today, *, data_dir=None, limit=5, dismissed=None):
+    """从 ~/.nga/data/hot-*.json 精选 3-5 条 A 类高互动社区热议选题（微头条/公众号推文利器）。"""
+    d_dir = data_dir or _os.environ.get("NGA_DATA_DIR") or _NGA_DATA_DEFAULT
+    dismissed_set = set(dismissed or ())
+    hot_paths = sorted(_glob.glob(_os.path.join(d_dir, "hot-*.json")))
+    if not hot_paths:
+        return []
+
+    # 优先取今天和昨天的热帖快照；若今天尚未落盘则取最近 2 份
+    day_obj = dt.date.fromisoformat(today)
+    target_dates = {day_obj.isoformat(), (day_obj - dt.timedelta(days=1)).isoformat()}
+    picked = [p for p in hot_paths if _os.path.basename(p)[4:-5] in target_dates]
+    if not picked:
+        picked = hot_paths[-2:]
+    else:
+        picked = picked[-2:]
+
+    latest_snap_date = _os.path.basename(picked[-1])[4:-5]
+    by_tid = {}
+    for p in picked:
+        snap_d = _os.path.basename(p)[4:-5]
+        try:
+            data = _json.loads(_Path(p).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for t in data.get("threads") or []:
+            if not isinstance(t, dict) or not t.get("tid"):
+                continue
+            tid = int(t["tid"])
+            rep = int(t.get("replies") or 0)
+            prev = by_tid.get(tid)
+            if not prev or rep >= prev["replies"]:
+                thread_file = _os.path.join(d_dir, "threads", "%d.json" % tid)
+                has_body = False
+                if _os.path.isfile(thread_file):
+                    try:
+                        btxt = (_json.loads(_Path(thread_file).read_text(encoding="utf-8")).get("body") or "").strip()
+                        has_body = len(btxt) >= 30
+                    except Exception:
+                        pass
+                by_tid[tid] = {
+                    "tid": tid,
+                    "subject": _clean_nga_subject(t.get("subject") or ""),
+                    "raw_subject": str(t.get("subject") or "").strip(),
+                    "replies": rep,
+                    "postdate": int(t.get("postdate") or 0),
+                    "date": str(t.get("postdateCst") or "")[:10] or snap_d,
+                    "postdate_cst": str(t.get("postdateCst") or ""),
+                    "snap_date": snap_d,
+                    "url": _NGA_BASE_URL % tid,
+                    "has_body": has_body,
+                }
+
+    # 按热度筛选 A 类高互动帖子并聚类去重
+    clusters = {}
+    for item in sorted(by_tid.values(), key=lambda x: (x["replies"], x["postdate"]), reverse=True):
+        subj = item["subject"]
+        if len(subj) < 6 or _NGA_NOISE_RE.search(subj):
+            continue
+        if item["replies"] < 15:
+            continue
+        cid, tag, default_headline = _classify_nga_cluster(subj)
+        if not cid:
+            if item["replies"] >= 35 and _NGA_DEBATE_CUE_RE.search(subj):
+                cid = "misc-%d" % item["tid"]
+                tag = "🔥 社区高热议题"
+                default_headline = ""
+            else:
+                continue
+        bucket = clusters.setdefault(cid, {
+            "cid": cid,
+            "debate_tag": tag,
+            "default_headline": default_headline,
+            "threads": [],
+        })
+        bucket["threads"].append(item)
+
+    ranked = []
+    for bucket in clusters.values():
+        threads = sorted(bucket["threads"], key=lambda x: (x["replies"], x["postdate"]), reverse=True)
+        lead = threads[0]
+        slot_key = "nga-%d" % lead["tid"]
+        if slot_key in dismissed_set:
+            # 若领衔帖已被跳过，看看同簇是否全部被跳过
+            if all(("nga-%d" % x["tid"]) in dismissed_set for x in threads):
+                continue
+            continue
+        top_threads = threads[:3]
+        total_replies = sum(x["replies"] for x in threads)
+        extra_replies = sum(x["replies"] for x in threads[1:4])
+        in_latest = any(x["snap_date"] == latest_snap_date for x in threads)
+        # 优先保证热度门槛：单帖 >= 20 或同簇合计 >= 35
+        if lead["replies"] < 20 and total_replies < 35:
+            continue
+        score = lead["replies"] + extra_replies * 0.35 + (25 if len(threads) >= 2 else 0) + (18 if in_latest else 0)
+        ranked.append((score, lead["replies"], slot_key, bucket, lead, top_threads, total_replies, len(threads)))
+
+    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    picked_clusters = ranked[:max(1, int(limit or 5))]
+
+    conn = content_store.open_readonly(db_path)
+    out = []
+    try:
+        for _score, _lrep, slot_key, bucket, lead, top_threads, total_replies, total_cnt in picked_clusters:
+            tids = [x["tid"] for x in top_threads]
+            headline = bucket["default_headline"] if (bucket["default_headline"] and total_cnt >= 2) else lead["subject"]
+            if len(headline) > 36:
+                headline = headline[:35].rstrip("，、；： ") + "…"
+            nga_rows, related_vids = _find_related_db_rows(conn, tids, headline + " " + lead["subject"], today)
+            by_url = {r.get("source_url"): r for r in nga_rows}
+            materials = []
+            for t in top_threads:
+                db_r = by_url.get(t["url"])
+                if db_r:
+                    materials.append(material(db_r))
+            for rv in related_vids:
+                materials.append(material(rv))
+
+            reason = (
+                "NGA 近48h 高热讨论 · 聚合 %d 帖共 %d 条回复（最高单帖 %d 回复，仅作选题引子、生成时脱敏重创作）"
+                % (total_cnt, total_replies, lead["replies"])
+                if total_cnt > 1
+                else "NGA 近48h 高热讨论 · 单帖 %d 条回复（仅作选题引子、生成时脱敏重创作）" % lead["replies"]
+            )
+            topic = {
+                "slot_key": slot_key,
+                "source_kind": "nga_hot",
+                "title": headline,
+                "lead_subject": lead["subject"],
+                "lead_tid": lead["tid"],
+                "debate_tag": bucket["debate_tag"],
+                "total_replies": total_replies,
+                "lead_replies": lead["replies"],
+                "thread_count": total_cnt,
+                "latest_date": max(x["date"] for x in top_threads),
+                "form": "mix",
+                "angle": "",
+                "boundary": "仅内部选题雷达；严禁搬运原帖正文与ID，事实以资料库与官方口径为准",
+                "reason": reason,
+                "stage": "社区热议",
+                "summary_id": None,
+                "has_package": False,
+                "task_error": "",
+                "task_error_at": "",
+                "materials": materials,
+                "related_videos": [material(rv) for rv in related_vids],
+                "nga_threads": [
+                    {
+                        "tid": x["tid"],
+                        "subject": x["subject"],
+                        "replies": x["replies"],
+                        "date": x["date"],
+                        "url": x["url"],
+                        "has_body": x["has_body"],
+                    }
+                    for x in top_threads
+                ],
+                "candidate_id": None,
+                "standalone": True,
+                "custom": False,
+                "tier": "A",
+                "tier_label": "A类 · NGA高互动热议（微头条利器）",
+                "publish_advice": "优先发头条号「微头条」带互动提问 + 公众号热点评论（借题发挥，绝不搬运原帖）",
+                "notify_recommended": True,
+                "toutiao_recommended": True,
+            }
+            try:
+                from . import wechat_mp_publisher
+                topic["short_title"] = wechat_mp_publisher.make_short_title(headline, 20)
+            except Exception:
+                topic["short_title"] = headline[:20]
+            out.append(topic)
+    finally:
+        conn.close()
+    return out
+
+
+# ─── 2026-12-02 NGA 搜一搜长尾问答词池（三级搜索词雷达） ───
+_NGA_QA_INTENT_RE = re.compile(
+    r"怎么|如何|在哪|哪里|多少级|有没有|请问|请教|求助|不懂就问|必做|怎么做|怎么冲|怎么转|怎么算|怎么选|怎么刷|"
+    r"门任务|前置|配方|图纸|声望|训练点|在哪看|收益|实装|冷却|爆本|飞行点|天赋|宏",
+    re.I,
+)
+_NGA_QA_SKIP_RE = re.compile(
+    r"吐槽|破事|全需队|G团|金团|ROLL团|毛人|恶臭|屠宰场|缺奶吗|怎么改名字|改名字|手柄|天气系统|"
+    r"动作条|团队框架|屏蔽插件|广告|找不到.*憋死|好玩的东西|战复|正常队友|生理不适|老显卡|怎么找公会|"
+    r"招募|收人|出号|代练|陪玩|卖水|血变多了|大洋那边|没我身上好能不能需|小团体",
+    re.I,
+)
+_NGA_QA_TID_RE = re.compile(r"tid=(\d+)")
+
+_NGA_QA_CLUSTERS = (
+    ("qa-level60-todo", "🔍 满级与团本筹备", r"满级.*必做|60级.*必做|门任务|黑龙门|奥妮克希亚.*门|龙火护符",
+     "魔兽无限服60级满级必做任务", "魔兽无限服60级满级必做任务清单与团本前置攻略"),
+    ("qa-hyjal-rep", "🔍 声望与任务", r"海加尔.*声望|海山.*声望|海加尔守护者",
+     "魔兽无限服海加尔声望", "魔兽无限服海加尔守护者声望怎么冲？任务路线汇总"),
+    ("qa-supply-rep", "🔍 声望与任务", r"杜隆塔尔.*声望|后勤补给部|黑喉.*声望",
+     "魔兽无限服阵营声望攻略", "魔兽无限服新增声望怎么冲？后勤补给与黑喉路线"),
+    ("qa-lockout-cd", "🔍 副本与机制", r"爆本|1小时CD|一小时CD|副本.*CD|重置次数",
+     "魔兽无限服爆本CD怎么算", "魔兽无限服爆本CD怎么算？副本1小时次数规则答疑"),
+    ("qa-bs-spec", "🔍 专业与配方", r"锻造.*分支|铸剑.*护甲|护甲大师|武器大师|大师级.*裁缝|大师级.*炼金|剥皮.*暴击|采矿.*耐力|专业收益",
+     "魔兽无限服专业分支与收益", "魔兽无限服专业收益与分支转换怎么弄？实装门槛一览"),
+    ("qa-eng-recipes", "🔍 专业与配方", r"新增.*工程.*图纸|工程图纸|新配方|附魔.*卷轴",
+     "魔兽无限服新增工程图纸", "魔兽无限服新增工程图纸与专业配方出处汇总"),
+    ("qa-brd-drop", "🔍 副本与装备", r"黑石深渊.*饰品|博学坠饰|有没有实装|单刷厄运|箱子.*战利品",
+     "魔兽无限服副本掉落实装", "魔兽无限服热门副本饰品与单刷掉落实装核对"),
+    ("qa-bg-queue", "🔍 战场与声望", r"战场.*怎么排|怎么排队|奥山.*声望|战场.*声望",
+     "魔兽无限服战场怎么排", "魔兽无限服战场排队入口与奥山声望获取说明"),
+    ("qa-flight-map", "🔍 地图与跑图", r"飞行点|环形山.*飞|跑图|坐骑.*多少级",
+     "魔兽无限服飞行点与跑图", "魔兽无限服飞行点解锁与关键地图跑图路线"),
+    ("qa-pet-hunter", "🔍 职业与天赋", r"宝宝.*技能|训练点|猎人.*兽王|凶暴.*天赋",
+     "魔兽无限服猎人宝宝天赋", "魔兽无限服猎人宝宝技能训练点与兽王天赋答疑"),
+    ("qa-druid-level", "🔍 职业与天赋", r"德鲁伊.*天赋|小德.*升级|鸟德.*天赋",
+     "魔兽无限服德鲁伊练级天赋", "魔兽无限服德鲁伊用什么天赋升级？练级加点思路"),
+    ("qa-warrior-tank", "🔍 职业与天赋", r"小号战士|做好一个T|战士.*装备|防战.*仇恨|防骑.*神圣之盾",
+     "魔兽无限服坦克与战士练级", "魔兽无限服战士练级配装与副本做T实用要点"),
+)
+
+
+def _match_qa_cluster(subject):
+    s = _clean_nga_subject(subject)
+    for cid, cat, pat, seo_kw, seo_title in _NGA_QA_CLUSTERS:
+        if re.search(pat, s, re.I):
+            return (cid, cat, seo_kw, seo_title)
+    # 兜底：保留带明确游戏词（职业/副本/声望/专业/任务/装备/技能/宏）的高清问答帖
+    if re.search(r"天赋|声望|配方|图纸|任务|副本|装备|饰品|专业|锻造|裁缝|炼金|附魔|工程|采矿|剥皮|草药|猎人|战士|法师|术士|牧师|盗贼|圣骑士|萨满|德鲁伊|幻化|宏", s, re.I):
+        short_q = re.sub(r"^(?:请问|请教一下?|求助|不懂就问|老哥们|各位大佬|彦祖们|问一下)[，,、：:\s]*", "", s).strip()
+        short_q = short_q[:18].rstrip("？?！!，, ")
+        if len(short_q) >= 5:
+            seo_kw = ("魔兽无限服" + short_q[:9])[:14]
+            seo_title = f"魔兽无限服答疑：{short_q}"[:28]
+            return ("qa-misc-" + hashlib.sha1(short_q.encode("utf-8")).hexdigest()[:8], "🔍 玩法长尾问答", seo_kw, seo_title)
+    return ("", "", "", "")
+
+
+import hashlib
+
+
+def nga_qa_topics(db_path, today, *, limit=6, dismissed=None):
+    """从最近 7 天 NGA 玩家高频提问帖提炼「微信搜一搜三级长尾问答选题」。"""
+    dismissed_set = set(dismissed or ())
+    cutoff = (dt.date.fromisoformat(today) - dt.timedelta(days=7)).isoformat()
+    conn = content_store.open_readonly(db_path)
+    clusters = {}
+    try:
+        rows = conn.execute(
+            "SELECT id, title, author, published_at, source_sheet, source_row, source_url, length(trim(transcript)) AS blen"
+            " FROM videos WHERE source_sheet='NGA无限板块' AND published_at >= ?"
+            " ORDER BY published_at DESC, id DESC LIMIT 600",
+            (cutoff,),
+        ).fetchall()
+        for r in rows:
+            raw_t = str(r["title"] or "").strip()
+            subj = _clean_nga_subject(raw_t)
+            if len(subj) < 6 or len(subj) > 90:
+                continue
+            if not _NGA_QA_INTENT_RE.search(subj) or _NGA_QA_SKIP_RE.search(subj):
+                continue
+            cid, cat, seo_kw, seo_title = _match_qa_cluster(subj)
+            if not cid:
+                continue
+            m_tid = _NGA_QA_TID_RE.search(str(r["source_url"] or ""))
+            tid = int(m_tid.group(1)) if m_tid else 0
+            item = {
+                "video_id": int(r["id"]),
+                "tid": tid,
+                "subject": subj,
+                "date": str(r["published_at"] or "")[:10],
+                "url": str(r["source_url"] or ""),
+                "has_body": int(r["blen"] or 0) >= 30,
+                "row": dict(r),
+            }
+            bucket = clusters.setdefault(cid, {
+                "cid": cid,
+                "qa_category": cat,
+                "seo_keyword": seo_kw,
+                "seo_title": seo_title,
+                "items": [],
+            })
+            bucket["items"].append(item)
+
+        ranked = []
+        for b in clusters.values():
+            items = b["items"]
+            lead = items[0]
+            slot_key = "ngaqa-%d" % lead["video_id"]
+            if slot_key in dismissed_set:
+                continue
+            is_named = not b["cid"].startswith("qa-misc-")
+            score = (
+                (40 if is_named else 0)
+                + len(items) * 25
+                + (15 if any(x["has_body"] for x in items) else 0)
+                + (10 if lead["date"] >= (dt.date.fromisoformat(today) - dt.timedelta(days=2)).isoformat() else 0)
+            )
+            ranked.append((score, lead["date"], slot_key, b, lead, items[:3]))
+
+        ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        out = []
+        for _score, _ldate, slot_key, b, lead, top_items in ranked[:max(1, int(limit or 6))]:
+            tids = [x["tid"] for x in top_items if x["tid"]]
+            _nga_rows, related_vids = _find_related_db_rows(conn, tids, b["seo_title"] + " " + lead["subject"], today)
+            materials = [material(x["row"]) for x in top_items] + [material(rv) for rv in related_vids]
+            reason = (
+                "微信搜一搜三级长尾问答 · 近7天 %d 位玩家提及同题（主词前置 + 问答摘要，吃搜索长尾）" % len(b["items"])
+                if len(b["items"]) > 1
+                else "微信搜一搜三级长尾问答 · 玩家真实卡点提问（用我方客户端实装数据一锤定音作答）"
+            )
+            topic = {
+                "slot_key": slot_key,
+                "source_kind": "nga_qa",
+                "title": b["seo_title"],
+                "seo_keyword": b["seo_keyword"],
+                "qa_category": b["qa_category"],
+                "question_count": len(b["items"]),
+                "latest_date": lead["date"],
+                "form": "guide",
+                "angle": "",
+                "boundary": "仅内部搜一搜长尾问答雷达；严禁搬运原帖文字与ID，事实以实装数据为准",
+                "reason": reason,
+                "stage": "搜一搜长尾",
+                "summary_id": None,
+                "has_package": False,
+                "task_error": "",
+                "task_error_at": "",
+                "materials": materials,
+                "related_videos": [material(rv) for rv in related_vids],
+                "nga_threads": [
+                    {
+                        "tid": x["tid"],
+                        "subject": x["subject"],
+                        "date": x["date"],
+                        "url": x["url"],
+                        "has_body": x["has_body"],
+                    }
+                    for x in top_items
+                ],
+                "candidate_id": None,
+                "standalone": True,
+                "custom": False,
+                "tier": "B",
+                "tier_label": "搜一搜 · 三级长尾问答",
+                "publish_advice": "公众号建议关闭群发通知（静默吃微信搜一搜长尾），标题前15字已前置主词",
+                "notify_recommended": False,
+                "toutiao_recommended": False,
+            }
+            try:
+                from . import wechat_mp_publisher
+                topic["short_title"] = wechat_mp_publisher.make_short_title(b["seo_title"], 20)
+            except Exception:
+                topic["short_title"] = b["seo_title"][:20]
+            out.append(topic)
+        return out
+    finally:
+        conn.close()

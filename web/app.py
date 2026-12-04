@@ -10253,14 +10253,41 @@ def api_ops_today():
         text_model = _editorial_config(required=True)["model"]
     except ValueError:
         text_model = ""
-    selected_topics, mix_summary = ops_today.allocate_ab_topics(fresh, total=5, a_ratio=0.7)
+    dismissed = ops_today.load_dismissed(OUTPUT_DIR, today=board["today"])
+    fresh_active = [topic for topic in fresh if topic["slot_key"] not in dismissed]
+    selected_topics, mix_summary = ops_today.allocate_ab_topics(fresh_active, total=5, a_ratio=0.7)
+    nga_topics = ops_today.nga_hot_topics(DB_PATH, board["today"], limit=5, dismissed=dismissed)
+    nga_qa_topics = ops_today.nga_qa_topics(DB_PATH, board["today"], limit=6, dismissed=dismissed)
     for _ex in existing:
         ops_today.enrich_topic_tier(_ex)
-    return jsonify({"today": board["today"], "channel": channel, "topics": selected_topics, "existing": existing,
+    return jsonify({"today": board["today"], "channel": channel, "topics": selected_topics,
+                    "nga_topics": nga_topics, "nga_qa_topics": nga_qa_topics, "dismissed_count": len(dismissed),
+                    "existing": existing,
                     "mix_summary": mix_summary,
                     "sources": sources, "last_match": status.get("last_ok"),
                     "match_error": match_error, "text_model": text_model,
                     "generation_enabled": bool(text_model) and _original_graphics_enabled()})
+
+
+@app.route("/api/ops/today/dismiss", methods=["POST"])
+def api_ops_today_dismiss():
+    from src import ops_today
+    data = request.get_json(force=True, silent=True) or {}
+    slot_key = str(data.get("slot_key") or "").strip()
+    if not slot_key or not plan_series.SLOT_RE.fullmatch(slot_key):
+        return jsonify({"error": "选题编号有误"}), 400
+    ttl = 5 if slot_key.startswith(("nga-", "ngaqa-")) else 7
+    active = ops_today.dismiss_topic(OUTPUT_DIR, slot_key, title=str(data.get("title") or ""), ttl_days=ttl)
+    return jsonify({"ok": True, "slot_key": slot_key, "dismissed_count": len(active)})
+
+
+@app.route("/api/ops/today/restore_dismissed", methods=["POST"])
+def api_ops_today_restore_dismissed():
+    from src import ops_today
+    data = request.get_json(force=True, silent=True) or {}
+    slot_key = str(data.get("slot_key") or "").strip()
+    active = ops_today.restore_dismissed(OUTPUT_DIR, slot_key=slot_key)
+    return jsonify({"ok": True, "dismissed_count": len(active)})
 
 
 @app.route("/api/ops/today/status")

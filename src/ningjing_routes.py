@@ -111,9 +111,12 @@ def api_ningjing_from_today():
     video_ids = data.get("video_ids") or []
     summary_id = data.get("summary_id")
     supplement_ids = data.get("supplement_ids") or []
+    source_kind = str(data.get("source_kind") or "").strip()
+    nga_threads = data.get("nga_threads") or []
+    seo_keyword_hint = str(data.get("seo_keyword") or "").strip()
 
-    if not video_ids and not summary_id:
-        return jsonify({"ok": False, "error": "缺少选题素材（video_ids 或 summary_id）"}), 400
+    if not video_ids and not summary_id and not nga_threads:
+        return jsonify({"ok": False, "error": "缺少选题素材（video_ids、summary_id 或 nga_threads）"}), 400
 
     try:
         ai_cfg = _editorial_ai_config()
@@ -150,6 +153,9 @@ def api_ningjing_from_today():
                 video_ids=video_ids,
                 summary_id=summary_id,
                 supplement_ids=supplement_ids,
+                source_kind=source_kind,
+                nga_threads=nga_threads,
+                seo_keyword_hint=seo_keyword_hint,
                 progress_cb=_cb,
             )
             with _nj_lock:
@@ -166,6 +172,122 @@ def api_ningjing_from_today():
                     "done": True,
                     "error": str(exc)[:300],
                     "progress": "生成失败",
+                })
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return jsonify({"ok": True, "job_id": job_id})
+
+
+
+
+@bp.route("/api/ningjing/regenerate", methods=["POST"])
+def api_ningjing_regenerate():
+    """按最新策略（纯净破冰档 + 搜一搜SEO + 3套结构 + 经验库）一键重生成历史图包。"""
+    data = request.get_json(force=True, silent=True) or {}
+    pack_id = str(data.get("pack_id") or "").strip()
+    if not pack_id:
+        return jsonify({"ok": False, "error": "缺少 pack_id"}), 400
+    mf_path = NJ_DIR / pack_id / "manifest.json"
+    if not mf_path.is_file():
+        return jsonify({"ok": False, "error": f"找不到历史图包：{pack_id}"}), 404
+    try:
+        old_mf = json.loads(mf_path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"读取 manifest 失败：{exc}"}), 500
+
+    # 1. 副本手账（grimoire-*）：直接重渲
+    if old_mf.get("theme") == "grimoire" and pack_id.startswith("grimoire-"):
+        dungeon_id = pack_id[len("grimoire-"):]
+        try:
+            app_root = ningjing_studio._find_app_root()
+            NJ_DIR.mkdir(parents=True, exist_ok=True)
+            spec = ningjing_studio.build_dungeon_notebook_spec(app_root, dungeon_id)
+            manifest = ningjing_studio.render_pack(spec, NJ_DIR)
+            return jsonify({"ok": True, "sync": True, "manifest": manifest})
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)[:300]}), 500
+
+    # 2. 今日选题/NGA热议/搜一搜问答包（today-*）：走后台大模型重生成任务
+    tm = old_mf.get("today_meta") or {}
+    slot_key = str(tm.get("slot_key") or "").strip()
+    video_ids = tm.get("video_ids") or []
+    summary_id = tm.get("summary_id")
+    source_kind = str(tm.get("source_kind") or "").strip()
+    nga_tids = tm.get("nga_tids") or []
+    seo_keyword_hint = str(tm.get("seo_keyword") or old_mf.get("seo_keyword") or "").strip()
+    title = str(old_mf.get("title") or "").strip()
+
+    nga_threads = []
+    if nga_tids:
+        import os as _os
+        nga_dir = pathlib.Path(_os.environ.get("NGA_DATA_DIR") or _os.path.expanduser("~/.nga/data"))
+        for tid in nga_tids:
+            th_info = {"tid": tid, "subject": "", "date": ""}
+            tp = nga_dir / "threads" / f"{tid}.json"
+            if tp.is_file():
+                try:
+                    td = json.loads(tp.read_text(encoding="utf-8"))
+                    th_info["subject"] = str(td.get("subject") or "").strip()
+                    th_info["date"] = str(td.get("firstPostDate") or td.get("listPostdateCst") or "")[:10]
+                except Exception:
+                    pass
+            nga_threads.append(th_info)
+
+    if not video_ids and not summary_id and not nga_threads:
+        return jsonify({"ok": False, "error": "该历史图包缺少关联素材（video_ids / summary_id / nga_tids），请通过「生成日报/副本」重新生成"}), 400
+
+    try:
+        ai_cfg = _editorial_ai_config()
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    job_id = uuid.uuid4().hex[:12]
+    with _nj_lock:
+        _nj_jobs[job_id] = {
+            "job_id": job_id,
+            "slot_key": slot_key or pack_id,
+            "running": True,
+            "done": False,
+            "progress": "已提交，按最新策略重新读取素材...",
+            "error": "",
+            "manifest": None,
+            "started_at": time.time(),
+        }
+
+    def _worker():
+        def _cb(msg):
+            with _nj_lock:
+                if job_id in _nj_jobs:
+                    _nj_jobs[job_id]["progress"] = msg
+        try:
+            NJ_DIR.mkdir(parents=True, exist_ok=True)
+            manifest = today_ningjing.generate_pack_from_today_topic(
+                db_path=DB_PATH,
+                ai_config=ai_cfg,
+                out_root=NJ_DIR,
+                slot_key=slot_key or "regen",
+                title=title,
+                video_ids=video_ids,
+                summary_id=summary_id,
+                source_kind=source_kind,
+                nga_threads=nga_threads,
+                seo_keyword_hint=seo_keyword_hint,
+                progress_cb=_cb,
+            )
+            with _nj_lock:
+                _nj_jobs[job_id].update({
+                    "running": False,
+                    "done": True,
+                    "progress": "已按最新策略重生成完成",
+                    "manifest": manifest,
+                })
+        except Exception as exc:
+            with _nj_lock:
+                _nj_jobs[job_id].update({
+                    "running": False,
+                    "done": True,
+                    "error": str(exc)[:300],
+                    "progress": "重生成失败",
                 })
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -472,6 +594,8 @@ async function loadAll() {
       </div>
     `).join('');
     const rec = pk.draft_receipt ? `<span class="badge badge-ok">已推草稿 ${pk.draft_receipt.pushed_at}</span>` : '';
+    const modeTag = pk.wechat_promo_mode === 'clean' ? '<span class="badge badge-ok">纯净破冰</span>' : (pk.wechat_promo_mode === 'native_mp' ? '<span class="badge">原生小程序</span>' : '<span class="badge">旧版策略</span>');
+    const seoTag = pk.seo_keyword ? `<span class="badge">🔍 ${pk.seo_keyword}</span>` : '';
     const tbs = (pk.talent_builds || []).map(tb => {
       if (tb.status === 'verified') {
         const imgL = tb.panel_img_rel ? ` · <a href="/media/ningjing/${pk.pack_id}/wechat/${tb.panel_img_rel}" target="_blank" style="color:#7EE787;">查看容器图</a>` : '';
@@ -487,13 +611,14 @@ async function loadAll() {
             <span class="pack-title">${pk.title}</span>
             <span class="badge">${pk.theme === 'grimoire' ? '复古羊皮纸手账风' : '暗调毛玻璃日报风'}</span>
             <span class="badge">${pk.column_name}</span>
-            ${rec}${tbs}
+            ${modeTag}${seoTag}${rec}${tbs}
           </div>
           <div class="pack-actions">
             <button class="btn-green" onclick="pushDraft({pack_id:'${pk.pack_id}'}, this)">🚀 推送到公众号草稿箱</button>
             <a class="btn-gold" href="/media/ningjing/${pk.pack_id}/${pk.wechat_article_html}" target="_blank">👁 预览公众号长文</a>
             <a class="btn-dark" href="/ningjing/carousel/${pk.pack_id}" target="_blank">📝 查看小绿书/头条配文</a>
             <a class="btn-dark" href="/api/ningjing/download_carousel_zip/${pk.pack_id}">📦 下载图包ZIP</a>
+            <button class="btn-dark" onclick="regenPack('${pk.pack_id}', this)">🔄 按最新策略重生成</button>
             <button class="btn-dark" onclick="promptTalent('${pk.pack_id}','','')">🎯 嵌入模拟器天赋</button>
           </div>
         </div>
@@ -535,7 +660,7 @@ async function pushDraft(payload, btn) {
     });
     const d = await r.json();
     if (!d.ok && d.duplicate && !payload.force) {
-      if (window.confirm('⚠️ 防重复推送拦截：\n' + d.error + '\n\n点击「确定」原地覆盖更新原草稿（不新建重复草稿），点击「取消」放弃。')) {
+      if (window.confirm('⚠️ 防重复推送拦截：\\n' + d.error + '\\n\\n点击「确定」原地覆盖更新原草稿（不新建重复草稿），点击「取消」放弃。')) {
         btn.disabled = false;
         btn.textContent = oldTxt;
         return await pushDraft(Object.assign({}, payload, {force: true}), btn);
@@ -571,6 +696,53 @@ async function genPack(mode) {
     await loadAll();
   } catch (e) {
     st.textContent = '❌ ' + e.message;
+  }
+}
+async function regenPack(packId, btn) {
+  if (!window.confirm('确定按最新策略（纯净破冰 + 搜一搜SEO + 实测批注）重新生成该图包吗？\\n（生成约需 30~45 秒，生成后置顶列表第一条）')) return;
+  const oldTxt = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ 提交重生成...';
+  try {
+    const r = await fetch('/api/ningjing/regenerate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({pack_id: packId})
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || '提交失败');
+    if (d.sync) {
+      alert('✅ 已按最新策略重生成：' + (d.manifest && d.manifest.title || packId));
+      await loadAll();
+      return;
+    }
+    const jobId = d.job_id;
+    const timer = setInterval(async () => {
+      try {
+        const jr = await (await fetch('/api/ningjing/job/' + encodeURIComponent(jobId), {cache: 'no-store'})).json();
+        if (jr.progress && jr.running) btn.textContent = '⏳ ' + jr.progress.slice(0, 14);
+        if (!jr.running) {
+          clearInterval(timer);
+          btn.disabled = false;
+          btn.textContent = oldTxt;
+          if (jr.error) {
+            alert('重生成失败：' + jr.error);
+          } else {
+            alert('✅ 已按最新策略重生成完成：' + (jr.manifest && jr.manifest.title || ''));
+            await loadAll();
+          }
+        }
+      } catch (e) {
+        clearInterval(timer);
+        btn.disabled = false;
+        btn.textContent = oldTxt;
+        alert('查询重生成状态失败：' + e.message);
+      }
+    }, 2000);
+  } catch (e) {
+    alert('重生成失败：' + e.message);
+    btn.disabled = false;
+    btn.textContent = oldTxt;
   }
 }
 loadAll();

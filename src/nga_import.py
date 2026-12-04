@@ -30,6 +30,8 @@ import nga_forum  # 复用 post_id / _clean / insert / SHEET，别处改口径�
 
 DATA_DIR_DEFAULT = os.path.expanduser("~/.nga/data")
 BOARD_GLOB = "board-*.json"
+HOT_GLOB = "hot-*.json"
+HOT_BASE_URL = "https://bbs.nga.cn/read.php?tid=%s"
 STATE_NAME = "nga_import_state.json"
 LOG_DIR_NAME = "logs"
 LOG_NAME = "nga_import.log"
@@ -49,6 +51,10 @@ def snapshot_date(path: str) -> str:
     return base[len("board-"):-len(".json")] if base.startswith("board-") else ""
 
 
+def hot_files(data_dir: str) -> List[str]:
+    return sorted(str(p) for p in Path(data_dir).glob(HOT_GLOB))
+
+
 def read_board(path: str) -> List[Dict[str, Any]]:
     try:
         with open(path, encoding="utf-8") as f:
@@ -57,7 +63,15 @@ def read_board(path: str) -> List[Dict[str, Any]]:
         print("[NGA导入] 读不了 %s：%s" % (os.path.basename(path), e), flush=True)
         return []
     rows = d.get("threads") or []
-    return [r for r in rows if isinstance(r, dict) and r.get("tid") and r.get("url")]
+    out = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("tid"):
+            continue
+        row = dict(r)
+        if not row.get("url"):
+            row["url"] = HOT_BASE_URL % row["tid"]
+        out.append(row)
+    return out
 
 
 def read_body(data_dir: str, tid: Any) -> Dict[str, Any]:
@@ -165,7 +179,12 @@ def sync(db_path: str, data_dir: str = DATA_DIR_DEFAULT, backfill: bool = False,
             return {"error": "", "skipped": "今天没有比 %s 更新的快照，本轮没动库" % (last or "（无）"),
                    "found": 0, "new": 0, "lastSnapshot": last}
 
-    flat = collect(data_dir, picked)
+    h_files = hot_files(data_dir)
+    if backfill:
+        picked_hot = h_files
+    else:
+        picked_hot = h_files[-3:] if h_files else []
+    flat = collect(data_dir, picked + picked_hot)
     rows = flat["rows"]
     if max_rows > 0:
         rows = rows[:max_rows]
@@ -185,6 +204,27 @@ def sync(db_path: str, data_dir: str = DATA_DIR_DEFAULT, backfill: bool = False,
     else:
         ins = nga_forum.insert(db_path, todo)
         res["new"] = len(ins)
+        # 若库里早先登记过的帖子（无正文）如今已补抓正文，顺手回填 transcript
+        updated_body = 0
+        backfill_candidates = [it for it in items if it["aweme_id"] in have and it.get("transcript")]
+        if backfill_candidates:
+            import sqlite3
+            con = sqlite3.connect(db_path)
+            try:
+                stamp = _now()
+                for it in backfill_candidates:
+                    cur = con.execute(
+                        "UPDATE videos SET transcript=?, status='已完成', updated_at=?"
+                        " WHERE aweme_id=? AND source_sheet=? AND (transcript IS NULL OR length(trim(transcript))=0)",
+                        (it["transcript"], stamp, it["aweme_id"], nga_forum.SHEET),
+                    )
+                    if cur.rowcount:
+                        updated_body += cur.rowcount
+                if updated_body:
+                    con.commit()
+            finally:
+                con.close()
+        res["bodyBackfilled"] = updated_body
         if ins:
             st["lastSnapshot"] = max(last, res["to"])
             st["lastRun"] = _now()

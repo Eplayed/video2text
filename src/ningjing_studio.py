@@ -135,9 +135,31 @@ def _tt_stat_lines(value: Any) -> List[str]:
     return [p.strip() for p in parts if p and p.strip()]
 
 
+def _materialize_pack_icon(icon_uri: str, wechat_dir: pathlib.Path) -> str:
+    """把装备图标拷进图包 wechat/icons/ 并返回相对路径：预览与公众号上传都只认包内本地相对路径。"""
+    from urllib.parse import unquote, urlparse
+    try:
+        p = pathlib.Path(unquote(urlparse(str(icon_uri)).path))
+    except Exception:
+        return ""
+    if not p.is_file():
+        return ""
+    dest_dir = wechat_dir / "icons"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / p.name
+    if not dest.is_file():
+        shutil.copyfile(p, dest)
+    return f"icons/{p.name}"
+
+
 def _render_wechat_inline_tooltip(it: Dict[str, Any]) -> str:
     """渲染 100% 兼容微信公众号富文本编辑器的游戏内物品属性框（无 flex/grid）。"""
     qc = _esc(it.get("quality_color") or _wow_quality_color(it.get("quality")))
+    icon_rel = _esc(it.get("icon_rel") or "")
+    icon_img = (
+        f'<img src="{icon_rel}" style="width:36px;height:36px;border:1px solid {qc};'
+        f'border-radius:6px;vertical-align:middle;margin-right:8px;" />'
+    ) if icon_rel else ""
     name = _esc(it.get("name") or "未知物品")
     q_txt = _esc(it.get("quality") or "")
     ilvl = _esc(it.get("ilvl") or "")
@@ -159,7 +181,7 @@ def _render_wechat_inline_tooltip(it: Dict[str, Any]) -> str:
         f'border: 1px solid rgba(255, 255, 255, 0.14); border-left: 4px solid {qc};">',
         f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
         f'font-size: 16px; font-weight: 700; color: {qc}; margin: 0 0 4px; line-height: 1.4;">'
-        f'{name}'
+        f'{icon_img}{name}'
         + (f' <span style="font-size: 12px; font-weight: 500; color: rgb(168, 162, 152);">（{head_meta}）</span>' if head_meta else '')
         + '</p>',
     ]
@@ -4024,11 +4046,23 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
     max_embed_cards = 2 if (layout_style == "light_cards" or promo_mode != "full") else 3
     if len(inline_files) > max_embed_cards:
         kept_card_indices = {1}
+        # 优先保「带装备的卡」：先看章节级 tooltip（有的 spec 把装备挂在 prose_sections 上），
+        # 再看卡级（含别名键），避免优先轮空转后按顺序补位、把装备图标整篇丢掉。
+        for sec in spec.get("prose_sections") or []:
+            if len(kept_card_indices) >= max_embed_cards:
+                break
+            if isinstance(sec, dict) and (sec.get("item_tooltips") or sec.get("compare_boxes")):
+                ci = int(sec.get("card_index") or 0)
+                if 2 <= ci <= len(inline_files):
+                    kept_card_indices.add(ci)
         for idx_ic in range(2, len(info_cards_only) + 1):
             if len(kept_card_indices) >= max_embed_cards:
                 break
             ic = info_cards_only[idx_ic - 1]
-            if isinstance(ic, dict) and (ic.get("item_tooltips") or ic.get("compare_boxes")):
+            if isinstance(ic, dict) and (
+                ic.get("item_tooltips") or ic.get("compare_boxes")
+                or ic.get("tooltips") or ic.get("items")
+            ):
                 kept_card_indices.add(idx_ic)
         for idx_ic in range(2, len(inline_files) + 1):
             if len(kept_card_indices) >= max_embed_cards:
@@ -4046,6 +4080,9 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
         sec_tooltips = sec.get("item_tooltips")
         if not sec_tooltips and isinstance(card_data, dict):
             sec_tooltips = card_data.get("item_tooltips")
+        for it in sec_tooltips or []:
+            if isinstance(it, dict) and it.get("icon_uri") and not it.get("icon_rel"):
+                it["icon_rel"] = _materialize_pack_icon(it["icon_uri"], wechat_dir)
         wx_sections.append({
             "title": sec.get("title") or "",
             "paragraphs": sec.get("paragraphs") or [],

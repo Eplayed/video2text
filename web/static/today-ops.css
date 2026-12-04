@@ -39,3 +39,20 @@
 .today-tier-a { background: rgba(230,184,91,0.18); color: #e5b85b; border: 1px solid rgba(230,184,91,0.48); }
 .today-tier-b { background: rgba(120,165,195,0.15); color: #8ab8d0; border: 1px solid rgba(120,165,195,0.38); }
 .today-advice { margin: 4px 0 6px; font-size: 12.5px; color: var(--text-secondary); }
+
+.today-nga-section { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--border); }
+.today-nga-section[hidden] { display: none; }
+.today-nga-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.today-nga-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.today-nga-title-wrap h4 { margin: 0; font-size: 14.5px; font-weight: 800; color: var(--text-primary); }
+.today-card-nga { border-left: 3px solid #e07b39; }
+.today-nga-heat { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: rgba(224,123,57,0.16); color: #f09554; border: 1px solid rgba(224,123,57,0.42); }
+.today-nga-threads { list-style: none; padding-left: 0; margin: 8px 0 11px; display: grid; gap: 5px; }
+.today-nga-threads li { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-secondary); line-height: 1.45; }
+.today-nga-rep { font-size: 11px; font-weight: 700; color: #f09554; min-width: 56px; font-variant-numeric: tabular-nums; }
+.today-nga-ext { font-size: 11.5px; color: var(--text-tertiary); text-decoration: underline; }
+.today-nga-ext:hover { color: var(--text-primary); }
+.today-skip-btn { margin-left: auto; color: var(--text-tertiary); }
+
+.today-card-qa { border-left: 3px solid #3c9d8b; }
+.today-qa-kw { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: rgba(60,157,139,0.16); color: #5cc4b0; border: 1px solid rgba(60,157,139,0.42); }

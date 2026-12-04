@@ -1018,7 +1018,7 @@ textarea{resize:vertical;min-height:84px}
 .pk-inline-item img{display:block;width:100%;aspect-ratio:16/10;object-fit:cover;border-radius:5px;margin-bottom:4px;background:#181816}
 .pk-inline-item span{display:block;font-size:11px;line-height:1.35;color:var(--text-secondary)}
 </style>
-  <link rel="stylesheet" href="/static/today-ops.css?v=20261117">
+  <link rel="stylesheet" href="/static/today-ops.css?v=20261202">
   <link rel="stylesheet" href="/static/guide-checklist.css?v=11">
 </head>
 <body>
@@ -1070,6 +1070,7 @@ textarea{resize:vertical;min-height:84px}
               <option value="wechat">公众号</option>
             </select></label>
             <button type="button" class="btn ghost sm" id="mkt-toggle-btn" aria-expanded="false">📣 营销：加载中</button>
+            <button type="button" class="btn ghost sm" id="today-restore-dismissed" hidden>恢复已跳过</button>
             <button type="button" class="btn ghost sm" data-today-refresh>刷新</button>
           </div>
         </div>
@@ -1077,6 +1078,28 @@ textarea{resize:vertical;min-height:84px}
         <div id="today-context" class="today-context" role="status"></div>
         <progress class="today-load-progress" data-today-load-progress aria-label="读取今日选题" hidden></progress>
         <div id="today-topics" class="today-topics"><p>正在加载选题…</p></div>
+        <div id="today-nga-section" class="today-nga-section" hidden>
+          <div class="today-nga-header">
+            <div class="today-nga-title-wrap">
+              <h4 id="today-nga-heading">🔥 NGA 社区热议</h4>
+              <span class="today-tier today-tier-a">A类 · 高互动/微头条利器</span>
+              <span id="today-nga-meta" class="today-tag"></span>
+            </div>
+            <span class="today-tag">仅作热点雷达 · 生成时自动脱敏重创作，不搬运原帖</span>
+          </div>
+          <div id="today-nga-topics" class="today-topics"></div>
+        </div>
+        <div id="today-qa-section" class="today-nga-section today-qa-section" hidden>
+          <div class="today-nga-header">
+            <div class="today-nga-title-wrap">
+              <h4 id="today-qa-heading">🔍 搜一搜长尾问答词池</h4>
+              <span class="today-tier today-tier-b">三级搜索词 · 静默吃搜一搜长尾</span>
+              <span id="today-qa-meta" class="today-tag"></span>
+            </div>
+            <span class="today-tag">提炼自近7天玩家高频提问 · 标题前15字埋词 + 问答摘要</span>
+          </div>
+          <div id="today-qa-topics" class="today-topics"></div>
+        </div>
         <details class="today-sources">
           <summary>自定义选题</summary>
           <form id="today-custom-form" class="today-actions">
@@ -6017,8 +6040,8 @@ async function mktOpenEditor(genre) {
   });
 })();
 </script>
-  <script src="/static/today-ops.js?v=20261119"></script>
-  <script src="/static/ningjing-panel.js?v=20261123"></script>
+  <script src="/static/today-ops.js?v=20261202"></script>
+  <script src="/static/ningjing-panel.js?v=20261202"></script>
   <script src="/static/forever-console.js?v=20261123"></script>
 </body>
 </html>
