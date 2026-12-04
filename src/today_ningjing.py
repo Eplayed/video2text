@@ -576,8 +576,8 @@ def _verified_db_hints(app_root: pathlib.Path, raw_text: str) -> str:
             it.get("bind") or "",
             it.get("unique") or "",
             it.get("slot_type") or "",
-            " / ".join(it.get("stats") or []),
-            " / ".join(it.get("use_lines") or []),
+            " / ".join(ningjing_studio._tt_stat_lines(it.get("stats"))),
+            " / ".join(ningjing_studio._tt_stat_lines(it.get("use_lines"))),
             it.get("flavor") or "",
             it.get("meta_right") or "",
             it.get("source") or "",
@@ -591,49 +591,256 @@ def _verified_db_hints(app_root: pathlib.Path, raw_text: str) -> str:
     return "\n".join(f"- {h}" for h in hints[:20])
 
 
-def _build_llm_prompt(topic_title: str, context_text: str, db_hints: str = "") -> str:
+_ARTICLE_STRUCTURES: List[Dict[str, str]] = [
+    {
+        "id": "verify",
+        "name": "实测核验型",
+        "guide": (
+            "本篇采用【实测核验型】结构（严禁照搬原素材行文顺序）：\n"
+            "  - 第 1 节：先抛核心结论与适用前提（什么等级/职业/场景下成立）；\n"
+            "  - 第 2 节：对照上方【数据库已核实名参考】逐项核对，补出原分享没讲全的具体属性、前置或门槛；\n"
+            "  - 第 3 节：拆解真实收益与时间/资源账，点出容易被忽略的细节；\n"
+            "  - 第 4 节（及后续）：给出不同玩家群体的直接操作建议与避坑提醒。"
+        ),
+    },
+    {
+        "id": "pitfall",
+        "name": "清单避坑型",
+        "guide": (
+            "本篇采用【清单避坑型】结构（严禁照搬原素材行文顺序）：\n"
+            "  - 第 1 节：开篇直接点出这个主题下玩家最容易踩的 1~2 个高成本大坑；\n"
+            "  - 第 2 节：按阶段/优先级理清执行清单（先做什么、后做什么、哪些可以跳过）；\n"
+            "  - 第 3 节：用【数据库已核实名参考】里的真实装备/任务/机制给出硬依据；\n"
+            "  - 第 4 节（及后续）：收束成一套进游戏就能照着干的省心流程。"
+        ),
+    },
+    {
+        "id": "compare",
+        "name": "对比拆解型",
+        "guide": (
+            "本篇采用【对比拆解型】结构（严禁照搬原素材行文顺序）：\n"
+            "  - 第 1 节：先摆清大家最容易纠结的核心分歧或常见误区；\n"
+            "  - 第 2 节：多维度横向对比不同路线/职业/方案的门槛、投入与实际体验；\n"
+            "  - 第 3 节：结合实装数据与真实刷本/练级场景做拆解验证；\n"
+            "  - 第 4 节（及后续）：按「独狼/轻度/开荒」给出一句话选型建议。"
+        ),
+    },
+]
+
+_KEYWORD_REPLY_VARIANTS: Dict[str, List[str]] = {
+    "团本": [
+        "准备打 12.10 团本的兄弟，公众号后台回个【团本】，黑龙门任务 11 步和开荒筹备清单都能直接对照着勾。",
+        "想核对黑龙门任务进度或团本药水/抗性准备的，直接在本号后台发【团本】就能拿到对照工具。",
+        "12.10 团本门任务和筹备表我都整理好了，进后台回复【团本】就能直接打开看。",
+        "还在跑门任务或者算开荒抗性的兄弟，后台顺手回一句【团本】，清单和步骤都有。",
+        "需要 12.10 团本筹备清单和门任务打卡表的，公众号后台直接回复【团本】自取。",
+    ],
+    "配装": [
+        "想看 60 级团前配装、海加尔峰 T1 和同部位备选出处的，公众号后台回个【配装】就能直接查。",
+        "纠结哪个部位先换、备选去哪刷的兄弟，本号后台发【配装】就能直接翻各职业清单。",
+        "60 级团前 27 套配装和备选掉落我都收齐了，进后台回复【配装】就能按部位对照。",
+        "刷本前想核一下自己职业的团前备选件，后台回个【配装】直接打开查就行。",
+        "需要 60 级团前配装与海加尔峰 T1 出处表的兄弟，公众号后台回复【配装】即可自取。",
+    ],
+    "天赋": [
+        "想对照各职业无限服魔改天赋和练级加点的，公众号后台回个【天赋】就能直接点开模拟器看。",
+        "洗天赋前拿不准点法的兄弟，本号后台发【天赋】，九职业实装天赋树和练级加点都能直接对照。",
+        "无限服九职业天赋树变动和练级方案都整理好了，进后台回复【天赋】就能直接查。",
+        "准备洗点开荒或者练小号的，后台顺手回一句【天赋】就能拿到现行版本对照工具。",
+        "需要无限服九职业练级天赋与模拟器对照的兄弟，公众号后台回复【天赋】即可自取。",
+    ],
+    "副本": [
+        "38 座副本的顺路任务、接取坐标和首领掉落都整理好了，公众号后台回个【副本】就能直接查。",
+        "进本前想顺手把前置任务全接齐、看看首领掉什么的，本号后台发【副本】直接对照就行。",
+        "跑本怕漏任务或者查不到新本入口坐标的兄弟，进后台回复【副本】就能打开完整清单。",
+        "刷五人本查顺路任务和掉落的，后台顺手回个【副本】就能按等级直接筛选。",
+        "需要 38 座副本顺路任务坐标与掉落清单的兄弟，公众号后台回复【副本】即可自取。",
+    ],
+    "无限": [
+        "平时查副本坐标、配装出处、天赋加点或常用宏，在公众号后台回个【无限】就能直接调出工具。",
+        "想把无限服的副本任务、团前配装和天赋速查放在手边的兄弟，本号后台发【无限】就行。",
+        "玩无限服常用的副本表、配装清单和宏命令我都归在一处了，后台回复【无限】直接打开。",
+        "需要随时查副本掉落、天赋或配装对照的，后台顺手回一句【无限】就能自取。",
+        "需要无限服副本坐标、配装清单、天赋模拟与常用宏速查的，公众号后台回复【无限】即可。",
+    ],
+}
+
+_KEYWORD_REPLY_MAP: Dict[str, str] = {k: v[0] for k, v in _KEYWORD_REPLY_VARIANTS.items()}
+
+_FOOTNOTE_VARIANTS: Dict[str, List[str]] = {
+    "nga_hot": [
+        "注：以上整理自近期玩家社区讨论与现行客户端信息，仅作思路参考，具体机制请以游戏内实装为准。",
+        "注：本文结合社区实测反馈与现行版本规则梳理，不代表官方口径，细节以游戏内实装及公告为准。",
+        "注：围绕近期热议整理的实操参考，具体数值与改动请以游戏内最新实装为准。",
+    ],
+    "nga_qa": [
+        "注：以上结合玩家高频实测与现行版本规则梳理，具体机制和细节请以游戏内实装为准。",
+        "注：本文按现行客户端数据与实测口径整理，若后续有热修调整，请以游戏内为准。",
+        "注：针对常见疑问整理的核对参考，游戏内机制如有更新，请以官方公告及实装为准。",
+    ],
+    "video": [
+        "注：以上结合玩家分享与游戏内实装数据核对整理，具体规则与数值请以实装为准。",
+        "注：本文按现行版本实装情况核验梳理，仅作玩法参考，细节以游戏内最新调整为准。",
+        "注：部分实测口径来自公开玩家经验并经现行数据复核，实际效果请以游戏内实装为准。",
+    ],
+}
+
+
+def _pick_keyword_reply_line(keyword: str, seed_text: str = "") -> str:
+    kw = keyword if keyword in _KEYWORD_REPLY_VARIANTS else "无限"
+    pool = _KEYWORD_REPLY_VARIANTS[kw]
+    idx = hashlib.sha1(f"kw:{kw}:{seed_text}".encode("utf-8")).digest()[0] % len(pool)
+    return pool[idx]
+
+
+def _pick_footnote_line(kind: str, seed_text: str = "") -> str:
+    pool = _FOOTNOTE_VARIANTS.get(kind) or _FOOTNOTE_VARIANTS["video"]
+    idx = hashlib.sha1(f"fn:{kind}:{seed_text}".encode("utf-8")).digest()[0] % len(pool)
+    return pool[idx]
+
+
+def _load_author_kb(v2t_root: pathlib.Path) -> Dict[str, Any]:
+    """加载作者真实经验/避坑知识库（优先读取 video2text/config/author_kb.json，回退仓库内置 seed）。"""
+    here = pathlib.Path(__file__).resolve().parent
+    for cand in (
+        v2t_root / "config" / "author_kb.json",
+        pathlib.Path.home() / "Documents/project/video2text/config/author_kb.json",
+        here / "author_kb_seed.json",
+    ):
+        if cand.is_file():
+            try:
+                doc = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("entries"), list):
+                    return doc
+            except Exception:
+                pass
+    return {"owner": "老张", "entries": []}
+
+
+_GENERIC_KB_TAGS = {"副本", "地下城", "装备", "任务", "职业", "练级", "专业", "无限", "插件", "声望"}
+
+
+def _match_author_kb(v2t_root: pathlib.Path, query_text: str, limit: int = 2, *, title_text: str = "") -> Dict[str, Any]:
+    """按主题关键词从 author_kb.json 精准挑选真实避坑与视角（避免仅凭泛词硬塞偏题内容）。
+
+    标题命中优先：正文泛提职业名（术士/萨满/战士等）不能让职业热修条目压过标题主题条目，
+    否则团本稿会配上「别冲动起号 + 回复【天赋】」这类跑题结尾。
+    """
+    kb = _load_author_kb(v2t_root)
+    txt_low = str(query_text or "").lower()
+    title_low = str(title_text or "").lower()
+    scored: List[tuple] = []
+    for entry in kb.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        tags = [str(t).strip() for t in (entry.get("tags") or []) if str(t).strip()]
+        hits = [t for t in tags if t.lower() in txt_low]
+        specific_hits = [h for h in hits if h not in _GENERIC_KB_TAGS]
+        # 必须命中至少 1 个具体业务词，或命中 >= 2 个标签才选用，严禁泛词「副本」硬拉偏题配装条目
+        if specific_hits or len(hits) >= 2:
+            t_hits = [t for t in tags if title_low and t.lower() in title_low]
+            t_specific = [h for h in t_hits if h not in _GENERIC_KB_TAGS]
+            scored.append((len(t_specific), len(t_hits), len(specific_hits), len(hits), sum(len(h) for h in hits), entry))
+    scored.sort(key=lambda x: x[:5], reverse=True)
+    titled = [x for x in scored if x[1] > 0]
+    pool = titled or scored
+    picked = [x[5] for x in pool[:max(1, int(limit))]]
+
+    lines: List[str] = []
+    for idx, e in enumerate(picked, 1):
+        pf = str(e.get("pitfall") or "").strip()
+        ang = str(e.get("author_angle") or "").strip()
+        lines.append(f"{idx}. 真实避坑：{pf}\n   作者视角：{ang}")
+
+    top_kw = str((picked[0].get("keyword_reply") if picked else "") or "无限").strip()
+    if top_kw not in _KEYWORD_REPLY_VARIANTS:
+        top_kw = "无限"
+    starter_note = str((picked[0].get("author_angle") if picked else "") or "").strip()
+    return {
+        "owner": str(kb.get("owner") or "老张"),
+        "entries": picked,
+        "prompt_block": "\n".join(lines),
+        "author_note_default": starter_note,
+        "keyword_reply": top_kw,
+        "keyword_reply_line": _pick_keyword_reply_line(top_kw, query_text[:80]),
+    }
+
+
+def _pick_structure(slot_key: str, title: str) -> Dict[str, str]:
+    idx = hashlib.sha1(f"{slot_key}:{title}".encode("utf-8")).digest()[0] % len(_ARTICLE_STRUCTURES)
+    return _ARTICLE_STRUCTURES[idx]
+
+
+def _build_llm_prompt(
+    topic_title: str,
+    context_text: str,
+    db_hints: str = "",
+    *,
+    kb_block: str = "",
+    structure: Optional[Dict[str, str]] = None,
+) -> str:
     hints_block = f"\n【本站数据库已核实名参考（遇到同音错听以此为准）】：\n{db_hints}\n" if db_hints else ""
-    return f"""你是「宁静之光」风格的魔兽世界（无限服）资深编辑与信息图表设计师。
-请严格基于下方【输入素材】与【数据库实名参考】，不要编造任何未出现的数字、掉落几率、时间或官方未宣布的机制，把选题编译成一套「宁静风双轨内容 JSON」——同时用于渲染 3:4 轮播图卡和公众号内联长文。
+    kb_section = (
+        f"\n【作者真实经验/避坑知识库（只能选用以下真实条目融入解读与批注，严禁凭空编造库外个人经历）】：\n{kb_block}\n"
+        if kb_block
+        else ""
+    )
+    struct = structure or _ARTICLE_STRUCTURES[0]
+    return f"""你是魔兽世界（无限服）资深玩家编辑与信息图表设计师。
+请把下方【输入素材】当作「话题引子」，结合【数据库已核实名参考】与【作者真实经验/避坑知识库】，重构出一篇**原创解读与实装核验型**的「双轨内容 JSON」——同时用于渲染 3:4 轮播图卡和公众号内联长文。
 
 【输入选题】：{topic_title}
-{hints_block}
+{hints_block}{kb_section}
+【本篇指定结构 —— {struct['name']}】：
+{struct['guide']}
+
 【硬性纪律】：
-1. **绝对忠于事实 + 过滤语音同音错听**：
-   - 只写素材里有依据的事实、数字、等级与结论；如果是第三方主播经验或怀疑（如“疑似触发概率高”），必须保留“按主播实测分享/疑似”，不得写成官方结论。
-   - **识别并规避 ASR 错听专名**：语音转写常把地名/物品名听歪（如“孤雾大名”“独词”“藏兵武器”“48个背包”“保库亏雷”“苍丝的旅行者”“天意”“普拉莫的科球体台制服”实为“18格背包”“宝库傀儡”“沧桑的旅行者”“天裔”“普拉莫的苛求体态制服”）。若某词明显是同音错写，必须对照上方【数据库已核实名参考】或语境还原正确名称，**绝不能把明显错别字印上大图**！
-2. **禁止内部术语与敷衍省略**：
+1. **以我方核验与补充为主，绝不复述洗稿**：
+   - **禁止照搬原视频的行文顺序和句式**，必须按上方【本篇指定结构】重组内容；把素材观点当作讨论起点，重点用【数据库已核实名参考】和【作者真实经验/避坑知识库】补出原分享没讲全的前提、实装属性与避坑点。
+   - 绝对忠于事实：不编造任何未出现的数字、掉落几率、时间或官方未宣布的机制；主播个人经验或猜测必须保留「按玩家实测/社区反馈」，不得写成官方定论。
+   - **识别并规避 ASR 错听专名**：若某词明显是同音错写（如“48个背包”实为“18格背包”、“断崖”实为“断牙”、“天意”实为“天裔”），必须对照【数据库已核实名参考】还原正确名称，**绝不能把错别字印上大图**！
+2. **去 AI 味、禁止内部术语与套话**：
    - 读者可见文字中严禁出现「口播」「转写」「ASR」「视频1」「整理稿」「素材未提」「素材原话」「素材标题」「待核实」等编辑内部字眼；
-   - **绝对禁止写「视频中展示，此处略」「详见视频」「请看画面」这类空话**！只要【视频画面实拍提取】或【数据库已核实名参考】里有具体装备名、护甲/属性数值、套装部件或技能效果，必须如实结构化呈现出来。
-3. **正文与图卡互补（拒绝纯文字复读，必须配游戏装备框与图标）**：
-   - `prose_sections`：写 **1~2 段克制流畅的叙事正文**（每段 45~120 字），重点定性词用 `**词组**` 包裹（染暗金色），重点数字/等级/人数/属性用 `!!数字!!` 包裹（染橙红色）。
-   - **当主题涉及具体装备、套装、任务奖励或神器物品时**（无论来自上方【数据库已核实名参考】还是【视频画面实拍提取】）：
-     - 必须专门设计 **2~4 张 `item_tooltips` 真实装备属性卡**（每张卡放 **2 件**装备框 + 1 条简短 `quote`，或放 **1 件**装备框 + `icon_rows`/`pill_rows`），把**物品实名、品质（如 史诗/精良）、装等、绑定/唯一限制（如 装备唯一：专家级(1)）、部位与护甲类型（如 手部 · 布甲）、全部白字基础属性（如 `58 护甲`、`+12 耐力`、`+14 智力`、`+7 自然抗性`）与 `装备：`/`使用：` 绿字效果**完整填入 `stats` 与 `use_lines`；
-     - 若涉及多职业套装全览（如全职业团本 T1），用 **2~3 张 `item_tooltips` 卡展示代表性职业散件实装属性**，再用 **1~2 张 `icon_rows` 卡按职业/专精列出其余职业核心定位与图标**（`icon_query` 填纯职业/部位/专业实名如 `法师`、`战士`、`圣骑士`、`牧师`、`德鲁伊`、`猎人`、`萨满`、`锻造`、`裁缝`、`制皮`），确保整套图包既有真实装备属性又有游戏图标，绝不退化成纯文字清单！
-   - `cards`：**每张普通卡片包含至少 2 个组件块**（例如 `kpis` + `icon_rows` + `quote`，或 2 件 `item_tooltips` + `quote`），保证 `3:4` 竖版卡片画面饱满（占画高 65%~85%），不要只放 1 块留下半截大黑底！
-4. **卡片版式多样性（常规选题 4~5 张信息卡；多职业套装/装备全览可放 5~7 张信息卡，相邻卡片变换版式）**：
-   每张信息卡可组合以下字段：
-   - `kpis`: 最多 3 项三列数字看板 `[{{"val":"50-57级","label":"海山入门怪等级"}}, ...]`（每项 val ≤6 字，label ≤10 字）
-   - `stat_change`: 单条核心变化对比 `{{"name":"魂铸套","sub":"坦克向调整","before":"力量","after":"法术强度"}}`
-   - `hero_stat`: 醒目大数字 `{{"num":"1.0","unit":"秒攻速","desc":"海加尔山新猎人宠物亮点"}}`
-   - `item_tooltips`: 游戏内真实物品属性卡组：若单张卡仅放 **1 件** `item_tooltips`，**必须额外搭配** `pill_rows`（2~3 条实战用法/场景/获取贴士）或 `kpis` + `quote`，保证 `3:4` 竖版画面饱满不留大黑底；若同卡放 2~3 件物品则仅配 `quote` 防溢出 `[{{"id":221315,"name":"物品实名","quality":"精良","ilvl":60,"bind":"拾取后绑定","unique":"唯一","slot_type":"物品 · 玩具","stats":[],"use_lines":["使用：..."],"flavor":"","source":"出处","meta_right":"售价 46银 18铜"}}]`
-   - `icon_rows`: 2~4 条带游戏图标的条目 `[{{"title":"技能/物品/地点名","icon_query":"用于查图标的纯游戏实名（如 召唤雄鹰/风怒图腾/黑喉要塞/塑源者平台/战歌峡谷）","badge":"4字标签","desc":"一句话说明（≤32字）"}}]`
-   - `pill_rows`: 2~4 条胶囊分类列表 `[{{"tag":"4字标签","tone":"brown或green或blue","title":"主标题（≤22字）","sub":"补充说明（≤28字）"}}]`
-   - `timeline`: 2~4 个纵向阶段节点 `[{{"time":"阶段/日期","title":"节点标题","desc":"简短说明","color":"#E5B869或#52B788或#4EA1E8"}}]`
-   - `compare_boxes`: 2 栏横向对比 `[{{"label":"一方","text":"要点","color":"#639BFF"}}, {{"label":"另一方","text":"要点","color":"#E05A47"}}]`
-   - `q_rows`: 2~3 条待解问题或清单 `[{{"symbol":"?","title":"问题/要点","desc":"简短解释"}}]`
-   - `summary`: 1 句总结语（≤45 字，可选）
-   - `quote`: 金线引用 `{{"text":"金句或实操结论（≤35字）","note":"补充注解（≤25字）"}}`（强烈建议短卡底部都配一条 `quote`，压住视觉重心）
-5. **标题长度限制（微信草稿箱硬上限）**：`title` 必须 **≤ 28 个汉字**，精炼有吸引力。
+   - **严禁使用 AI 套话**（「综上所述」「总而言之」「不难看出」「值得注意的是」「让我们拭目以待」「总的来说」），全文用实在、克制、像老玩家聊天一样的平实口吻；
+   - **绝对禁止写「详见视频」「请看画面」「此处略」这类空话**！有具体装备、属性、坐标或机制必须结构化写清。
+3. **扎实正文深度（目标阅读时长 ≥1.5 分钟 + 自然覆盖微信搜一搜关键词）**：
+   - `prose_sections`：每节写 **2~3 段扎实叙事正文（每节合计 220~320 字）**，既有结论也有为什么、怎么操作、什么坑别踩；自然带出核心搜索词（如 `魔兽世界无限服`、具体职业/副本/装备/任务实名），不要生硬堆砌关键词；重点定性词用 `**词组**` 包裹（染暗金色），重点数字/等级/人数/属性用 `!!数字!!` 包裹（染橙红色）。
+   - `author_note`：输出 **1 句 45~90 字的大白话「老张实测批注」**，**必须严格取材自上方【作者真实经验/避坑知识库】**，方便作者发前 10 秒按需微调，绝不编造虚构经历。
+   - **当主题涉及具体装备、套装、任务奖励或神器物品时**：
+     - 必须专门设计 **2~4 张 `item_tooltips` 真实装备属性卡**（每张卡放 **2 件**装备框 + 1 条简短 `quote`，或放 **1 件**装备框 + `icon_rows`/`pill_rows`），把物品实名、品质、装等、绑定/唯一限制、部位与护甲类型、全部白字基础属性与绿字效果完整填入；
+     - 多职业套装全览用 2~3 张 `item_tooltips` + 1~2 张 `icon_rows`（`icon_query` 填纯职业/部位/专业实名）。
+   - `cards`：**每张普通卡片包含至少 2 个组件块**，保证 `3:4` 竖版画面饱满（占画高 65%~85%）。
+4. **卡片版式多样性（常规选题 4~5 张信息卡；多职业套装全览 5~7 张，相邻卡片变换版式）**：
+   - `kpis` / `stat_change` / `hero_stat` / `item_tooltips` / `icon_rows` / `pill_rows` / `timeline` / `compare_boxes` / `q_rows` / `quote` 按需混排。
+5. **微信搜一搜 SEO 硬规范（标题 + 摘要 + 首段三处精准埋词）**：
+   - `seo_keyword`：提炼本篇唯一核心搜一搜主词（6~14 字，例如 `魔兽无限服黑龙门任务`、`魔兽无限服60级团前配装`、`魔兽无限服九职业天赋`）；
+   - `seo_synonyms`：列出 2~3 个玩家可能搜的近义长尾词（例如 `魔兽世界无限`、`奥妮克希亚门任务`、`龙火护符`）；
+   - `title`（≤ 28 字）：**主标题前 15 个汉字内必须包含 `魔兽无限` 或 `魔兽无限服` + 本篇核心搜一搜业务词**（不要写漏「魔兽」，不要写空洞情绪标题）；
+   - `seo_digest`（60~95 字）：微信搜一搜专用摘要，写成 **「问题 + 核心答案要点」**，必须自然包含 `seo_keyword` 和 1 个近义词（用于直接写入公众号草稿箱摘要栏）；
+   - **`lead_text` 与第 1 节首段（前 200 字内）**：必须自然出现 1~2 次 `seo_keyword` 及近义长尾词（不生硬堆砌）；
+   - `closing_lines`：**取消打油诗**！只输出 **1~2 句自然大白话收尾**（第 2 句抛一个贴合本篇主题的具体互动提问，引导评论区留言）；
+   - **公众号正文零外链纪律**：`prose_sections`、`lead_text`、`author_note`、`closing_lines`、`seo_digest`、`footnote` 中**绝对禁止出现任何网址（如 paoben.top）或二维码/太阳码引导**。
+
+【卡片组件字段精确格式（严格遵守类型，不得把数组写成对象或字符串）】：
+- `kpis`: 数组 `[{{"val":"短词","label":"说明"}}]`（最多 3 项）
+- `hero_stat`: 对象 `{{"num":"12.10","unit":"首开日期","desc":"一句话说明"}}`
+- `compare_boxes`: **2 项对象数组** `[{{"label":"方案A","text":"核心要点（≤55字）","color":"#639BFF"}},{{"label":"方案B","text":"核心要点（≤55字）","color":"#E05A47"}}]`
+- `icon_rows`: 数组 `[{{"title":"条目名","icon_query":"纯职业/专业/副本实名","badge":"4字标签","desc":"一句话说明（≤32字）"}}]`
+- `pill_rows`: 数组 `[{{"tag":"4字标签","tone":"brown或green或blue","title":"主标题（≤22字）","sub":"补充说明（≤28字）"}}]`
+- `q_rows`: 数组 `[{{"symbol":"?","title":"建议或问题（≤22字）","desc":"简短解释（≤36字）"}}]`
+- `quote`: **对象** `{{"text":"金句或观察（≤35字）","note":"补充说明（≤25字）"}}`
 
 【严格输出如下 JSON】（不要输出多余解释）：
 {{
-  "title": "主标题（≤28字）",
+  "title": "主标题（≤28字，前15字内必含「魔兽无限/魔兽无限服」+核心搜索词）",
+  "seo_keyword": "本篇唯一搜一搜主词（6~14字，如 魔兽无限服黑龙门任务）",
+  "seo_synonyms": ["近义搜索词1", "近义搜索词2", "近义搜索词3"],
+  "seo_digest": "60~95字搜一搜专用摘要（问题 + 核心答案要点，必含主词与近义词，0网址）",
   "column_name": "无限服日报 或 无限服攻略（二选一）",
   "hero_hint": "最贴切主题的2-4字游戏关键词（如 猎人 / 达拉然 / 战士 / 黑上）",
-  "lead_text": "1句话导语钩子（≤55字）",
+  "lead_text": "1~2句自然口语开篇导语（≤65字，不用AI套话）",
   "cover": {{
-    "kicker": "栏目小标签 · 今日速览",
+    "kicker": "栏目小标签 · 实装核验",
     "title_line1": "封面大标题第一行（≤9字）",
     "title_line2": "封面大标题第二行（≤9字）",
     "subtitle": "副标题一句话（≤22字）"
@@ -650,13 +857,17 @@ def _build_llm_prompt(topic_title: str, context_text: str, db_hints: str = "") -
   "prose_sections": [
     {{
       "title": "第1节小标题（≤20字）",
-      "paragraphs": ["第一段叙事正文，**定性重点**与!!定量数字!!。", "第二段补充，自然引出下方图卡。"],
+      "paragraphs": [
+        "第一段扎实正文（90~140字），自然带出**定性重点**与!!定量数字!!。",
+        "第二段结合游戏实装细节与常见误区展开（90~140字），自然引出下方图卡。"
+      ],
       "card_index": 1
     }}
   ],
-  "closing_lines": ["四字或六字短句1，", "短句2，", "短句3，", "短句4。"],
-  "footnote": "注：本文整理自公开视频与社区分享，具体数值与机制请以游戏内实装与官方公告为准。",
-  "caption_text": "200字左右小绿书/头条配文（文末分两行醒目标出两个独立入口：第一行 📱 手机小程序：微信搜「跑本无限助手」；第二行 💻 电脑资料站：浏览器打开 paoben.top）+ 文末5个#话题标签"
+  "author_note": "1句取材自【作者真实经验/避坑知识库】的平实批注（45~90字，严禁编造库外经历）",
+  "closing_lines": ["1句自然口语收尾总结。", "💬 互动提问：结合本篇具体玩法抛1个二选一或经验提问？评论区聊聊！"],
+  "footnote": "注：本文参考公开玩家分享并结合游戏内实装数据核对整理，具体数值与机制请以游戏内实装及官方公告为准。",
+  "caption_text": "200字左右小绿书/头条配文（文末分两行标出：第一行 📱 手机小程序：微信搜「跑本无限助手」；第二行 💻 电脑资料站：浏览器打开 paoben.top）+ 文末5个#话题标签"
 }}
 
 【注意】：`prose_sections` 的数量必须与 `cards` 数量**严格一一对应**（常规 4~5 节，多职业套装/装备全览 5~7 节），第 `i` 节的 `prose_sections[i-1]` 必须写第 `i` 张卡 `cards[i-1]` 的同一主题/同一职业，`card_index` 严格等于 `1, 2, ..., N`，**绝对禁止图文错位**！
@@ -664,6 +875,384 @@ def _build_llm_prompt(topic_title: str, context_text: str, db_hints: str = "") -
 【输入素材】：
 {context_text[:15500]}
 """
+
+
+def _gather_nga_hot_context(
+    nga_threads: Optional[List[Dict[str, Any]]] = None,
+    data_dir: Optional[str] = None,
+) -> str:
+    """将 NGA 热帖线索整理为脱敏背景（不暴露帖主 ID 与原帖链接，防模型抄写原句）。"""
+    import os as _os
+
+    d_dir = data_dir or _os.environ.get("NGA_DATA_DIR") or _os.path.expanduser("~/.nga/data")
+    lines: List[str] = []
+    for idx, th in enumerate(nga_threads or [], 1):
+        if not isinstance(th, dict):
+            continue
+        tid = th.get("tid")
+        subj = str(th.get("subject") or th.get("title") or "").strip()
+        rep = th.get("replies")
+        dt_str = str(th.get("date") or "").strip()
+        if not subj and not tid:
+            continue
+        head = f"- 社区热点线索 {idx}"
+        meta = []
+        if rep is not None:
+            meta.append(f"热议度 {rep} 条讨论")
+        if dt_str:
+            meta.append(dt_str)
+        if meta:
+            head += f"（{'，'.join(meta)}）"
+        head += f"：{subj}"
+        lines.append(head)
+        if tid:
+            tp = pathlib.Path(d_dir) / "threads" / f"{tid}.json"
+            if tp.is_file():
+                try:
+                    raw = json.loads(tp.read_text(encoding="utf-8"))
+                    body = re.sub(r"\s+", " ", str(raw.get("body") or "")).strip()
+                    body = re.sub(r"https?://\S+", "", body)
+                    body = re.sub(r"\b(?:bbs\.nga\.cn|ngabbs\.com|nga\.178\.com)\S*", "", body, flags=re.I)
+                    body = re.sub(r"UID[:：]?\s*\d+", "", body, flags=re.I)
+                    body = re.sub(r"\s{2,}", " ", body).strip()
+                    if body:
+                        lines.append(f"  讨论背景摘录（仅供理解争论焦点，严禁照抄原句）：{body[:900]}")
+                except Exception:
+                    pass
+    if not lines:
+        return ""
+    return (
+        "【近期无限服社区热议线索（仅作选题引子与观点交锋背景，严禁复述原句、严禁提及论坛名或帖主 ID）】\n"
+        + "\n".join(lines)
+    )
+
+
+def _build_nga_debate_prompt(
+    topic_title: str,
+    context_text: str,
+    db_hints: str = "",
+    *,
+    kb_block: str = "",
+) -> str:
+    hints_block = f"\n【本站数据库已核实名参考（机制/装备/名称以此为准）】：\n{db_hints}\n" if db_hints else ""
+    kb_section = (
+        f"\n【作者真实经验/避坑知识库（只能选用以下真实条目融入解读与批注，严禁凭空编造库外个人经历）】：\n{kb_block}\n"
+        if kb_block
+        else ""
+    )
+    return f"""你是魔兽世界（无限服）资深玩家编辑与爆款微头条/公众号热点评论作者。
+请围绕下方【社区热议选题】与【背景线索】，创作一套 **A类高互动热点评论** 的「双轨内容 JSON」——同时用于头条号「微头条」/小绿书 3:4 轮播图卡和公众号内联长文。
+
+【社区热议选题】：{topic_title}
+{hints_block}{kb_section}
+【合规与创作铁律（必须 100% 遵守）】：
+1. **借题发挥、严禁搬运**：
+   - 上方社区线索仅用来理解「玩家这几天在吵什么、两派分别站什么立场」。
+   - **绝对禁止照抄或改写原帖段落，绝对禁止出现「NGA」「某论坛」「某楼主」「原帖」「链接」及任何发帖人 ID**；统一用「近期无限服社区热议」「不少玩家争论」「支持派/反对派声音」等客观综述口吻。
+   - 严禁使用 AI 套话（「综上所述」「总而言之」「不难看出」「值得注意的是」「让我们拭目以待」），全文用老玩家聊天的实在口吻。
+2. **事实核验与口径边界**：
+   - 凡涉及游戏机制、技能效果、装备属性、副本与官方蓝贴，必须以【数据库已核实名参考】或公开官方信息为准；**严禁编造未出现的官方改动、掉落百分比或内部数据**。
+   - 玩家社区的担忧、推测与风向评价，必须明确写「玩家普遍反馈/社区讨论观点」，绝不冒充暴雪官方定论。
+3. **A 类高互动结构（4 张高密度竖版图卡 + 4 节扎实正文，专为评论区互动设计）**：
+   - 第 1 张卡（争议起火点）：用 `kpis`（讨论焦点/涉及场景/核心分歧，不编造虚假比例）或 `hero_stat` + `pill_rows` + `quote`，一句话讲清「为什么这事最近把玩家吵翻了」。
+   - 第 2 张卡（正反观点正面交锋）：**必须使用 `compare_boxes`**（左右两栏鲜明对比支持方 vs 反对方核心逻辑）+ `quote`，制造强冲突感与代入感。
+   - 第 3 张卡（背后的玩法账与机制逻辑）：用 `icon_rows`（`icon_query` 填纯职业/装备/专业/副本实名如 `法师`/`术士`/`猎人`/`战士`/`圣骑士`/`德鲁伊`/`锻造`/`附魔`）或 `pill_rows` + `quote`，跳出情绪拆解背后的真实游戏机制、时间成本或资源矛盾。
+   - 第 4 张卡（普通玩家应对与互动收尾）：用 `q_rows`（2~3 条中立务实的避坑/选择建议）+ `quote`，不拉偏架，并留下引发评论区站队的思考。
+   - 每张普通卡片至少包含 **2 个组件块**，保证 `3:4` 竖版画面饱满不留大黑底。
+4. **正文深度、真人批注与微头条配文要求**：
+   - `prose_sections`：与 `cards` 严格一一对应（4 节，`card_index` 为 `1, 2, 3, 4`）；每节写 **2~3 段扎实叙事评论（每节合计 200~300 字）**，自然带出 `魔兽世界无限服` 与具体职业/副本/机制词；重点定性词用 `**词组**` 包裹（染暗金色），重点数字/等级/人数用 `!!数字!!` 包裹（染橙红色）。
+   - `author_note`：输出 **1 句 45~90 字的大白话「老张实测批注」**，**必须严格取材自上方【作者真实经验/避坑知识库】**，方便作者发前 10 秒按需微调。
+   - `title`：必须 **≤ 28 个汉字**，兼顾明确搜索词与冲突悬念感。
+   - **公众号正文零外链纪律**：`prose_sections`、`lead_text`、`author_note`、`closing_lines`、`footnote` 中**绝对禁止出现任何网址（如 paoben.top）或二维码引导**。
+   - `caption_text`（头条号「微头条」/小绿书配文）：180~240 字，开头第一句直接抛争议钩子，中间 3 行短句提炼两派观点，结尾**必须抛出明确的二选一互动提问**，文末分两行标出双端入口（第一行 `📱 手机小程序：微信搜「跑本无限助手」`；第二行 `💻 电脑资料站：浏览器打开 paoben.top`）+ 5 个 `#魔兽世界无限` 话题标签。
+   - `closing_lines`：**取消打油诗**！只输出 1 句自然收尾 + 1 句以 `💬 互动提问：` 开头的专属二选一讨论问题。
+
+【卡片组件字段精确格式（严格遵守类型，不得把数组写成对象或字符串）】：
+- `kpis`: 数组 `[{{"val":"短词","label":"说明"}}]`（最多 3 项）
+- `hero_stat`: 对象 `{{"num":"12.10","unit":"首开日期","desc":"一句话说明"}}`
+- `compare_boxes`: **2 项对象数组** `[{{"label":"支持派观点","text":"核心论据（≤55字）","color":"#639BFF"}},{{"label":"反对派观点","text":"核心论据（≤55字）","color":"#E05A47"}}]`
+- `icon_rows`: 数组 `[{{"title":"条目名","icon_query":"纯职业/专业/副本实名","badge":"4字标签","desc":"一句话说明（≤32字）"}}]`
+- `pill_rows`: 数组 `[{{"tag":"4字标签","tone":"brown或green或blue","title":"主标题（≤22字）","sub":"补充说明（≤28字）"}}]`
+- `q_rows`: 数组 `[{{"symbol":"?","title":"建议或问题（≤22字）","desc":"简短解释（≤36字）"}}]`
+- `quote`: **对象** `{{"text":"金句或观察（≤35字）","note":"补充说明（≤25字）"}}`
+
+【严格输出如下 JSON】（不要输出多余解释）：
+{{
+  "title": "高互动主标题（≤28字，前15字内含「魔兽无限/魔兽无限服」+议题关键词）",
+  "seo_keyword": "本篇核心搜一搜词（6~14字）",
+  "seo_synonyms": ["近义搜索词1", "近义搜索词2"],
+  "seo_digest": "60~95字搜一搜摘要（核心争议问题 + 两派关键结论，0网址）",
+  "column_name": "无限服日报",
+  "hero_hint": "最贴切主题的2-4字游戏关键词（如 术士 / 法师 / 猎人 / 副本 / 联盟 / 部落 / 铁炉堡）",
+  "lead_text": "1~2句自然口语争议导语（≤65字）",
+  "cover": {{
+    "kicker": "无限服热议 · 观点交锋",
+    "title_line1": "封面大标题第一行（≤9字）",
+    "title_line2": "封面大标题第二行（≤9字）",
+    "subtitle": "副标题一句话（≤22字）"
+  }},
+  "cards": [
+    {{
+      "title_line1": "卡片1主标题第一行（≤10字）",
+      "title_line2": "卡片1主标题第二行（≤11字，可选）",
+      "kpis": [{{"val": "短词", "label": "说明"}}],
+      "pill_rows": [{{"tag": "标签", "tone": "green", "title": "要点", "sub": "说明"}}],
+      "quote": {{"text": "核心观察", "note": "补充说明"}}
+    }}
+  ],
+  "prose_sections": [
+    {{
+      "title": "第1节小标题（≤20字）",
+      "paragraphs": [
+        "第一段扎实评论（90~140字），自然带出**定性重点**与!!定量数字!!。",
+        "第二段结合玩法机制与玩家处境展开（90~140字），自然引出下方图卡。"
+      ],
+      "card_index": 1
+    }}
+  ],
+  "author_note": "1句取材自【作者真实经验/避坑知识库】的平实批注（45~90字，严禁编造库外经历）",
+  "closing_lines": ["1句自然口语收尾。", "💬 互动提问：你的选择是A还是B？评论区聊聊！"],
+  "footnote": "注：本文围绕近期无限服社区热门讨论整理多方观点与机制参考，不代表官方立场，具体规则与数值请以游戏内实装及官方公告为准。",
+  "caption_text": "180-240字微头条/小绿书高互动配文（含二选一提问 + 小程序与资料站双入口 + 5个#话题标签）"
+}}
+
+【输入背景线索】：
+{context_text[:14000]}
+"""
+
+
+def _build_nga_qa_prompt(
+    topic_title: str,
+    context_text: str,
+    db_hints: str = "",
+    *,
+    kb_block: str = "",
+    seo_keyword_hint: str = "",
+) -> str:
+    hints_block = f"\n【本站数据库已核实名参考（机制/装备/坐标/任务以此为准）】：\n{db_hints}\n" if db_hints else ""
+    kb_section = (
+        f"\n【作者真实经验/避坑知识库（只能选用以下真实条目融入解读与批注，严禁凭空编造库外经历）】：\n{kb_block}\n"
+        if kb_block
+        else ""
+    )
+    kw_hint = f"\n【建议搜一搜核心主词】：{seo_keyword_hint}\n" if seo_keyword_hint else ""
+    return f"""你是魔兽世界（无限服）资深玩家编辑与「微信搜一搜」长尾问答攻略专家。
+请围绕下方【玩家高频搜一搜问答选题】与【背景线索】，创作一套 **直接解决玩家具体卡点** 的「搜一搜长尾问答攻略 JSON」——同时用于公众号内联长文和 3:4 轮播图卡。
+
+【玩家高频问答选题】：{topic_title}
+{kw_hint}{hints_block}{kb_section}
+【合规与 SEO 创作铁律（必须 100% 遵守）】：
+1. **以问题作引子、用实装事实作答（绝不搬运原帖）**：
+   - 上方社区提问线索仅用来了解「玩家卡在哪一步、最想问什么」。
+   - **绝对禁止照抄原帖文字、绝对禁止出现「NGA」「某论坛」「某楼主」「原帖」「链接」及任何发帖人 ID**；统一用「不少无限服玩家问」「很多满级/练级兄弟卡在这一步」等平实口吻。
+   - **事实红线**：所有具体任务、装备、配方、技能、坐标、等级门槛优先依据【数据库已核实名参考】或官方公开规则；未在库里确认过的数值或隐藏机制，必须明确标注「以游戏内当前实装为准」，**严禁编造不存在的 NPC 坐标、掉落百分比或假公式**！
+2. **微信搜一搜 SEO 3 处精准布局**：
+   - `seo_keyword`：唯一搜一搜长尾主词（6~14 字，如 `魔兽无限服海加尔声望`、`魔兽无限服爆本CD`、`魔兽无限服锻造分支`）；
+   - `seo_synonyms`：3 个玩家在微信搜索框里会打的近义长尾词；
+   - `title`（≤ 28 字）：**前 15 个字内必须自然包含 `魔兽无限服` + 玩家搜索的核心问题词**（采用「问题 + 解决方案」结构，例如 `魔兽无限服爆本CD怎么算？1小时次数规则与避坑`）；
+   - `seo_digest`（60~95 字）：写成 **「问题 + 一句话核心答案」**，必含主词与 1 个近义词（0 网址）；
+   - **`lead_text` + 第 1 节首段（前 200 字内）**：**先直接给一锤定音的结论**，并自然出现 1~2 次主词和近义词！
+3. **扎实问答结构（4 张清晰信息卡 + 4 节实用正文）**：
+   - 第 1 节：直接给核心答案与判定条件（省去废话，帮搜索进来的玩家 10 秒解决主问题）；
+   - 第 2 节：分步骤操作流程 / 获取路线 / 具体门槛对照；
+   - 第 3 节：结合实装数据或游戏机制拆解常见误区（为什么很多人按老 60 经验做会踩坑）；
+   - 第 4 节：省心执行建议与延伸关联提醒。
+   - 每节写 **2~3 段扎实实操正文（每节 200~300 字）**，禁用「综上所述」「总而言之」「不难看出」等 AI 套话；重点定性词用 `**词组**` 包裹，重点数字/等级用 `!!数字!!` 包裹。
+   - `author_note`：1 句 45~90 字的大白话「老张实测批注」，严格取材自上方【作者真实经验/避坑知识库】。
+   - **公众号正文零外链纪律**：`prose_sections`、`lead_text`、`author_note`、`closing_lines`、`seo_digest`、`footnote` 中**严禁出现任何网址或二维码引导**。
+
+【卡片组件字段精确格式（严格遵守类型，不得把数组写成对象或字符串）】：
+- `kpis`: 数组 `[{{"val":"短词","label":"说明"}}]`（最多 3 项）
+- `hero_stat`: 对象 `{{"num":"5次","unit":"每小时上限","desc":"一句话说明"}}`
+- `compare_boxes`: **2 项对象数组** `[{{"label":"常见误区","text":"说明（≤55字）","color":"#E05A47"}},{{"label":"正确做法","text":"说明（≤55字）","color":"#52B788"}}]`
+- `icon_rows`: 数组 `[{{"title":"条目名","icon_query":"纯职业/专业/副本实名","badge":"4字标签","desc":"一句话说明（≤32字）"}}]`
+- `pill_rows`: 数组 `[{{"tag":"4字标签","tone":"brown或green或blue","title":"主标题（≤22字）","sub":"补充说明（≤28字）"}}]`
+- `q_rows`: 数组 `[{{"symbol":"?","title":"常见问题（≤22字）","desc":"简短解答（≤36字）"}}]`
+- `quote`: **对象** `{{"text":"核心避坑结论（≤35字）","note":"补充说明（≤25字）"}}`
+
+【严格输出如下 JSON】（不要输出多余解释）：
+{{
+  "title": "搜一搜问答主标题（≤28字，前15字含「魔兽无限服」+核心问题词）",
+  "seo_keyword": "唯一搜一搜长尾主词（6~14字）",
+  "seo_synonyms": ["近义搜索词1", "近义搜索词2", "近义搜索词3"],
+  "seo_digest": "60~95字搜一搜问答摘要（问题 + 核心答案要点，必含主词与近义词，0网址）",
+  "column_name": "无限服攻略",
+  "hero_hint": "最贴切主题的2-4字游戏关键词（如 副本 / 锻造 / 猎人 / 战士 / 德鲁伊 / 海加尔）",
+  "lead_text": "1~2句开门见山直接给结论的导语（≤65字，含核心搜索词）",
+  "cover": {{
+    "kicker": "无限服答疑 · 实装速查",
+    "title_line1": "封面大标题第一行（≤9字）",
+    "title_line2": "封面大标题第二行（≤9字）",
+    "subtitle": "副标题一句话（≤22字）"
+  }},
+  "cards": [
+    {{
+      "title_line1": "卡片1：核心规则与结论",
+      "title_line2": "一句话记住关键门槛",
+      "kpis": [{{"val": "短词", "label": "核心参数"}}],
+      "pill_rows": [{{"tag": "规则", "tone": "green", "title": "要点1", "sub": "简明说明"}}, {{"tag": "规则", "tone": "blue", "title": "要点2", "sub": "简明说明"}}],
+      "quote": {{"text": "核心结论", "note": "实装依据"}}
+    }},
+    {{
+      "title_line1": "卡片2：实操步骤与判断",
+      "title_line2": "进游戏怎么核对",
+      "icon_rows": [{{"title": "实操要点1", "icon_query": "副本", "badge": "实操", "desc": "一句话说明"}}, {{"title": "实操要点2", "icon_query": "插件", "badge": "监控", "desc": "一句话说明"}}],
+      "quote": {{"text": "操作提醒", "note": "省心做法"}}
+    }},
+    {{
+      "title_line1": "卡片3：常见误区对比",
+      "title_line2": "别按错误印象踩坑",
+      "compare_boxes": [{{"label": "常见误区", "text": "错误理解与后果", "color": "#E05A47"}}, {{"label": "正确规则", "text": "游戏内实际机制", "color": "#52B788"}}],
+      "quote": {{"text": "避坑要点", "note": "核对口径"}}
+    }},
+    {{
+      "title_line1": "卡片4：省心执行清单",
+      "title_line2": "按顺序做少走弯路",
+      "q_rows": [{{"symbol": "1", "title": "建议1", "desc": "具体做法"}}, {{"symbol": "2", "title": "建议2", "desc": "具体做法"}}],
+      "quote": {{"text": "总结一句", "note": "实战建议"}}
+    }}
+  ],
+  "prose_sections": [
+    {{
+      "title": "第1节小标题（≤20字）",
+      "paragraphs": [
+        "第一段开门见山给结论（90~140字），自然带出**定性重点**与!!定量数字!!。",
+        "第二段补充前提条件与避坑细节（90~140字），自然引出下方图卡。"
+      ],
+      "card_index": 1
+    }}
+  ],
+  "author_note": "1句取材自【作者真实经验/避坑知识库】的平实批注（45~90字，直接写内容，不要以「老张实测批注：」开头，严禁偏题或编造经历）",
+  "closing_lines": ["1句实在收尾总结。", "💬 互动提问：你在游戏里还遇到过哪步卡住的细节？评论区留言我帮你核对！"],
+  "footnote": "注：本文围绕无限服玩家高频疑问结合现行客户端数据与公开规则整理，具体机制与数值请以游戏内实装及官方公告为准。",
+  "caption_text": "180-240字小绿书/头条问答干货配文（开头直击痛点+3点结论+小程序与资料站双入口+5个#话题标签）"
+}}
+
+【强制硬要求】：`cards` **必须严格输出 4 张不同版式的信息卡**，`prose_sections` 必须同样为 **4 节**，且 `card_index` 严格等于 `1, 2, 3, 4` 一一对应，**严禁只输出 1~2 张图卡**！
+
+【输入提问线索与背景】：
+{context_text[:14000]}
+"""
+
+
+_AI_CLICHES = ("综上所述", "总而言之", "不难看出", "值得注意的是", "让我们拭目以待", "总的来说")
+
+
+def _clean_author_note_text(note: str) -> str:
+    s = str(note or "").strip()
+    s = re.sub(r"^(?:老张实测批注|实测批注|老张批注|作者批注)\s*[:：]\s*", "", s)
+    return s.strip()
+
+
+def _audit_generated_article(
+    parsed: Dict[str, Any],
+    *,
+    topic_title: str,
+    is_nga_any: bool,
+    web_dom: str = "paoben.top",
+) -> List[str]:
+    """每次生成后自动核对事实红线、图卡数量、搜一搜 SEO 与纯净合规，返回问题列表（空即通过）。"""
+    issues: List[str] = []
+    title = str(parsed.get("title") or "").strip()
+    seo_digest = str(parsed.get("seo_digest") or "").strip()
+    lead = str(parsed.get("lead_text") or "").strip()
+    cards = [c for c in (parsed.get("cards") or []) if isinstance(c, dict)]
+    secs = [s for s in (parsed.get("prose_sections") or []) if isinstance(s, dict)]
+
+    # 1. 图卡数量与图文对齐
+    if len(cards) < 3:
+        issues.append(f"信息图卡数量不足（当前仅 {len(cards)} 张，必须严格输出 3~4 张不同版式的 cards 并与 prose_sections 1..N 一一对应）")
+    if len(secs) < 3:
+        issues.append(f"正文分节数量不足（当前仅 {len(secs)} 节，需 3~4 节扎实正文）")
+    elif len(cards) >= 3 and len(cards) != len(secs):
+        issues.append(f"图卡数（{len(cards)}）与正文分节数（{len(secs)}）不一致，必须严格一一对应")
+
+    # 2. 搜一搜 SEO 检查
+    if not any(k in title[:15] for k in ("魔兽无限", "魔兽世界无限")):
+        issues.append(f"主标题前 15 字未包含「魔兽无限」或「魔兽无限服」（当前标题：{title}）")
+    if len(seo_digest) < 28:
+        issues.append("缺少 60~95 字的搜一搜问答式摘要 seo_digest（问题 + 核心答案要点）")
+
+    # 3. 拼出公众号正文可见文本做红线扫描
+    wx_parts = [title, seo_digest, lead, str(parsed.get("author_note") or ""), str(parsed.get("footnote") or "")]
+    for s in secs:
+        wx_parts.append(str(s.get("title") or ""))
+        wx_parts.extend(str(p) for p in (s.get("paragraphs") or []))
+    wx_parts.extend(str(x) for x in (parsed.get("closing_lines") or []))
+    wx_blob = "\n".join(wx_parts)
+    all_blob = wx_blob + "\n" + json.dumps(cards, ensure_ascii=False)
+
+    # 3a. 常见魔兽游戏机制幻觉拦截（爆本 CD 绝非整点重置；排除“不是/绝非/误以为”等辟谣语境）
+    if any(k in f"{topic_title} {title}" for k in ("爆本", "1小时CD", "副本CD", "一小时CD")):
+        bad_reset = False
+        for m in re.finditer(r"整点重置|按整点划分|下一个整点|整点清零|2:00前|2:00后计数重置", all_blob):
+            ctx_before = all_blob[max(0, m.start() - 10) : m.start()]
+            if not re.search(r"不是|绝非|并非|非|误以为|以为|别按|切忌|错误", ctx_before):
+                bad_reset = True
+                break
+        if bad_reset:
+            issues.append(
+                "严重游戏事实错误：魔兽爆本 CD 绝不是「整点重置」！正确机制为「滚动 60 分钟窗口」——"
+                "同账号全角色共享每小时最多进入 5 个新副本 ID，从第 1 次进新本起满 60 分钟才释放第 1 个名额"
+                "（如 1:15 进第 1 次要到 2:15 才解封第 1 个名额，而非 2:00 整点清零）；且未重置副本进出同一 ID 不额外计次。"
+                "请立刻修正正文、图卡与 seo_digest 中所有整点重置错误表述！"
+            )
+
+    # 3b. 掉率百分比红线（严禁编造掉落几率百分比）
+    if re.search(r"(?:掉率|掉落率|掉落几率|爆率)\s*(?:约|为|是|高达|仅有)?\s*\d+(?:\.\d+)?%", all_blob):
+        issues.append("触犯红线：文中出现了具体掉落几率百分比，本站严禁写掉率百分比，请删去具体掉率数字")
+
+    # 3c. 公众号正文外链/论坛脱敏/AI套话检查
+    if web_dom.lower() in wx_blob.lower() or "http://" in wx_blob.lower() or "https://" in wx_blob.lower():
+        issues.append(f"公众号正文字段（title/seo_digest/prose_sections/author_note/footnote）禁止出现站外网址或 {web_dom}")
+    if is_nga_any and re.search(r"\bNGA\b|bbs\.nga\.cn|某楼主|原帖链接", wx_blob, re.I):
+        issues.append("社区脱敏违规：文中出现了 NGA / 某楼主 / 原帖链接字眼，请改为「近期无限服社区/不少玩家」")
+    hit_cliches = [c for c in _AI_CLICHES if c in wx_blob]
+    if hit_cliches:
+        issues.append(f"出现禁止使用的 AI 套话（{'、'.join(hit_cliches)}），请改为自然实在的玩家口吻")
+
+    return issues
+
+
+def _repair_generated_json(
+    client: Any,
+    *,
+    ai_config: Dict[str, str],
+    parsed: Dict[str, Any],
+    issues: List[str],
+    kb_block: str,
+    db_hints: str,
+) -> Dict[str, Any]:
+    """针对质检发现的问题做 1 次精准校对修复，保证落盘即为可直接发布的正确版本。"""
+    issue_txt = "\n".join(f"{i}. {msg}" for i, msg in enumerate(issues, 1))
+    kb_txt = f"\n【权威事实与真实经验参考（严禁违背）】：\n{kb_block}\n" if kb_block else ""
+    db_txt = f"\n【客户端数据库实名参考】：\n{db_hints}\n" if db_hints else ""
+    repair_prompt = f"""你是魔兽世界（无限服）资深审核主编。下方是一份待发布的 JSON 稿件，但自动质检发现了以下必须立刻修正的错误：
+
+【必须逐条修正的问题】：
+{issue_txt}
+{kb_txt}{db_txt}
+【修正要求】：
+1. 逐条彻底修掉上面列出的所有事实错误、图卡缺失、SEO 主词位置或合规问题；
+2. 保持原 JSON 全部顶层字段结构完整（`title`, `seo_keyword`, `seo_synonyms`, `seo_digest`, `column_name`, `hero_hint`, `lead_text`, `cover`, `cards`, `prose_sections`, `author_note`, `closing_lines`, `footnote`, `caption_text`）；
+3. `cards` 必须有 3~4 张不同版式的完整信息卡且与 `prose_sections`（`card_index: 1..N`）严格一一对应，每个卡片组件严格遵守对象数组/对象格式；
+4. `author_note` 直接写内容，不要以「老张实测批注：」开头；严禁偏题硬塞无关内容；
+5. 严格只输出修正后的完整 JSON（不要输出多余解释）。
+
+【待修正的 JSON】：
+{json.dumps(parsed, ensure_ascii=False)}
+"""
+    kwargs: Dict[str, Any] = {
+        "model": ai_config.get("model") or "deepseek-v4-pro",
+        "messages": [{"role": "user", "content": repair_prompt}],
+        "temperature": 0.15,
+        "response_format": {"type": "json_object"},
+    }
+    if ai_config.get("editorial"):
+        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    resp = client.chat.completions.create(**kwargs)
+    repaired = _parse_llm_json(resp.choices[0].message.content or "")
+    return repaired if (repaired and repaired.get("cards") and repaired.get("prose_sections")) else parsed
 
 
 def generate_pack_from_today_topic(
@@ -676,12 +1265,19 @@ def generate_pack_from_today_topic(
     video_ids: Optional[List[int]] = None,
     summary_id: Optional[int] = None,
     supplement_ids: Optional[List[int]] = None,
+    source_kind: str = "",
+    nga_threads: Optional[List[Dict[str, Any]]] = None,
+    seo_keyword_hint: str = "",
     progress_cb=None,
 ) -> Dict[str, Any]:
     """端到端将今日选题生成宁静风双模态成品包。"""
     def _prog(msg: str) -> None:
         if progress_cb:
             progress_cb(msg)
+
+    is_nga_qa = (source_kind == "nga_qa") or str(slot_key or "").startswith("ngaqa-")
+    is_nga_hot = (not is_nga_qa) and ((source_kind == "nga_hot") or str(slot_key or "").startswith("nga-"))
+    is_nga_any = is_nga_hot or is_nga_qa
 
     _prog("正在读取选题素材并校验游戏术语...")
     gathered = gather_topic_materials(
@@ -691,6 +1287,26 @@ def generate_pack_from_today_topic(
         supplement_ids=supplement_ids,
         title=title,
     )
+    if is_nga_any:
+        nga_ctx = _gather_nga_hot_context(nga_threads)
+        # 仅保留非论坛的辅助视频/官方公告正文，避免把原始论坛作者名塞进上下文
+        extra_non_forum = []
+        for v in gathered["videos"]:
+            if (v.get("source_sheet") or "") != "NGA无限板块" and (v.get("transcript") or "").strip():
+                extra_non_forum.append(
+                    f"【辅助参考（{v.get('source_sheet')} {(v.get('published_at') or '')[:10]}）】"
+                    f"标题：{v.get('title')}\n{(v.get('transcript') or '')[:2200]}"
+                )
+        parts = [x for x in (nga_ctx, "\n\n".join(extra_non_forum)) if x.strip()]
+        if not parts and title:
+            parts = [f"【近期无限服玩家高频疑问/热议主题】：{title}"]
+        gathered["context_text"] = "\n\n".join(parts)
+        gathered["sources_meta"] = (
+            ["无限服玩家高频问答整理", "无限服资料库实装核验"]
+            if is_nga_qa
+            else ["近期无限服社区热议整理", "无限服资料库核验"]
+        )
+
     if not gathered["context_text"].strip():
         raise RuntimeError("该选题暂无可用正文或转写素材，请先完成采集/转写。")
 
@@ -699,13 +1315,13 @@ def generate_pack_from_today_topic(
 
     app_root = ningjing_studio._find_app_root()
     v2t_root = _find_v2t_root()
-    frame_ocr_block = _extract_frame_ocr_context(gathered["videos"], v2t_root)
+    frame_ocr_block = "" if is_nga_any else _extract_frame_ocr_context(gathered["videos"], v2t_root)
     full_context = gathered["context_text"] + frame_ocr_block
     db_hints = _verified_db_hints(app_root, f"{gathered['title']} {full_context}")
 
-    # 按需检测视频帧是否包含天赋加点截图（无天赋画面则零额外大模型耗时直接跳过）
+    # 按需检测视频帧是否包含天赋加点截图（无天赋画面或社区热议/问答跳过，零额外耗时）
     talent_builds: List[Dict[str, Any]] = []
-    if talent_vision is not None:
+    if (not is_nga_any) and talent_vision is not None:
         try:
             talent_builds = talent_vision.extract_talent_builds_for_videos(
                 gathered["videos"],
@@ -729,13 +1345,40 @@ def generate_pack_from_today_topic(
     if verified_tb_hints:
         db_hints = (db_hints + "\n" if db_hints else "") + "\n".join(verified_tb_hints)
 
+    author_kb = _match_author_kb(v2t_root, f"{gathered['title']} {full_context}", limit=2, title_text=gathered["title"])
+    structure = _pick_structure(slot_key, gathered["title"])
+    promo_mode = (
+        ningjing_studio._resolve_wechat_promo_mode()
+        if hasattr(ningjing_studio, "_resolve_wechat_promo_mode")
+        else "clean"
+    )
+
     client = openai.OpenAI(
         api_key=ai_config["api_key"],
         base_url=ai_config.get("api_base") or "https://api.deepseek.com",
         timeout=150,
         max_retries=1,
     )
-    prompt = _build_llm_prompt(gathered["title"], full_context, db_hints=db_hints)
+    if is_nga_qa:
+        prompt = _build_nga_qa_prompt(
+            gathered["title"],
+            full_context,
+            db_hints=db_hints,
+            kb_block=author_kb["prompt_block"],
+            seo_keyword_hint=seo_keyword_hint,
+        )
+    elif is_nga_hot:
+        prompt = _build_nga_debate_prompt(
+            gathered["title"], full_context, db_hints=db_hints, kb_block=author_kb["prompt_block"]
+        )
+    else:
+        prompt = _build_llm_prompt(
+            gathered["title"],
+            full_context,
+            db_hints=db_hints,
+            kb_block=author_kb["prompt_block"],
+            structure=structure,
+        )
     kwargs: Dict[str, Any] = {
         "model": ai_config.get("model") or "deepseek-v4-pro",
         "messages": [{"role": "user", "content": prompt}],
@@ -747,9 +1390,45 @@ def generate_pack_from_today_topic(
 
     resp = client.chat.completions.create(**kwargs)
     raw_content = resp.choices[0].message.content or ""
+    # 输出侧兜底纠偏：模型仍可能把官方正名写成同音错字（深学/东泉谷/复苏种甲），按词库硬纠
+    try:
+        from . import term_glossary
+        raw_content = term_glossary.normalize_wow(raw_content, gathered["title"])
+    except Exception:
+        pass
     parsed = _parse_llm_json(raw_content)
     if not parsed or not parsed.get("cards") or not parsed.get("prose_sections"):
         raise RuntimeError("模型未能输出有效结构化 JSON，请重试。")
+
+    # 自动事实、SEO、图卡完整性与纯净合规质检（发现问题立刻做 1 次精准校对修复）
+    _web_dom_chk = ningjing_studio._resolve_web_domain() if hasattr(ningjing_studio, "_resolve_web_domain") else "paoben.top"
+    audit_issues = _audit_generated_article(
+        parsed, topic_title=gathered["title"], is_nga_any=is_nga_any, web_dom=_web_dom_chk
+    )
+    audit_repaired = False
+    if audit_issues:
+        _prog(f"自动质检发现 {len(audit_issues)} 处事实/SEO/图卡问题，正在校对修复...")
+        try:
+            parsed = _repair_generated_json(
+                client,
+                ai_config=ai_config,
+                parsed=parsed,
+                issues=audit_issues,
+                kb_block=author_kb["prompt_block"],
+                db_hints=db_hints,
+            )
+            audit_repaired = True
+        except Exception:
+            pass
+    final_audit_issues = _audit_generated_article(
+        parsed, topic_title=gathered["title"], is_nga_any=is_nga_any, web_dom=_web_dom_chk
+    )
+    quality_audit = {
+        "passed": len(final_audit_issues) == 0,
+        "repaired": audit_repaired,
+        "initial_issues": audit_issues,
+        "remaining_issues": final_audit_issues,
+    }
 
     _prog("正在匹配无限服高清图标与主题原画，准备 Playwright 渲染...")
     try:
@@ -783,10 +1462,86 @@ def generate_pack_from_today_topic(
     by_vid = {str(it.get("id")): it for it in verified_items if it.get("id")}
     by_vname = {it.get("name"): it for it in verified_items if it.get("name")}
 
-    raw_cards = parsed.get("cards") or []
+    def _sanitize_card_obj(c_obj: Dict[str, Any]) -> Dict[str, Any]:
+        """防御性规整大模型输出的卡片组件结构，杜绝 dict/str 形态漂移导致渲染崩溃。"""
+        def _as_dict_list(val: Any, fallback_builder) -> List[Dict[str, Any]]:
+            if not val:
+                return []
+            if isinstance(val, dict):
+                out = []
+                for k, v in val.items():
+                    if isinstance(v, dict):
+                        item = dict(v)
+                        item.setdefault("label", str(k))
+                        item.setdefault("title", str(k))
+                        out.append(item)
+                    elif isinstance(v, (str, int, float)):
+                        out.append(fallback_builder(str(v), label=str(k)))
+                return out
+            if isinstance(val, list):
+                out = []
+                for item in val:
+                    if isinstance(item, dict):
+                        out.append(dict(item))
+                    elif isinstance(item, (str, int, float)) and str(item).strip():
+                        out.append(fallback_builder(str(item).strip()))
+                return out
+            return []
+
+        if "compare_boxes" in c_obj:
+            c_obj["compare_boxes"] = _as_dict_list(
+                c_obj.get("compare_boxes"),
+                lambda s, label="观点": {"label": label, "text": s, "color": "#639BFF"},
+            )
+            palette = ("#639BFF", "#E05A47", "#E5B869", "#52B788")
+            for idx, b in enumerate(c_obj["compare_boxes"]):
+                if not b.get("text"):
+                    b["text"] = str(b.get("desc") or b.get("content") or b.get("points") or "")
+                if isinstance(b.get("text"), list):
+                    b["text"] = "\n".join(str(x) for x in b["text"] if x)
+                b.setdefault("label", f"观点 {idx + 1}")
+                b.setdefault("color", palette[idx % len(palette)])
+
+        if "kpis" in c_obj:
+            c_obj["kpis"] = _as_dict_list(
+                c_obj.get("kpis"),
+                lambda s, label="焦点": {"val": s[:8], "label": label},
+            )
+        if "pill_rows" in c_obj:
+            c_obj["pill_rows"] = _as_dict_list(
+                c_obj.get("pill_rows"),
+                lambda s, label="要点": {"tag": label[:4], "tone": "brown", "title": s, "sub": ""},
+            )
+        if "icon_rows" in c_obj:
+            c_obj["icon_rows"] = _as_dict_list(
+                c_obj.get("icon_rows"),
+                lambda s, label="": {"title": label or s[:14], "icon_query": label or s[:8], "badge": "", "desc": s},
+            )
+        if "q_rows" in c_obj:
+            c_obj["q_rows"] = _as_dict_list(
+                c_obj.get("q_rows"),
+                lambda s, label="": {"symbol": "?", "title": label or s[:22], "desc": "" if not label else s},
+            )
+        if "timeline" in c_obj:
+            c_obj["timeline"] = _as_dict_list(
+                c_obj.get("timeline"),
+                lambda s, label="阶段": {"time": label, "title": s, "desc": "", "color": "#E5B869"},
+            )
+        if "quote" in c_obj:
+            qv = c_obj.get("quote")
+            if isinstance(qv, str) and qv.strip():
+                c_obj["quote"] = {"text": qv.strip(), "note": ""}
+            elif not isinstance(qv, dict):
+                c_obj.pop("quote", None)
+        for dkey in ("hero_stat", "stat_change"):
+            if dkey in c_obj and not isinstance(c_obj.get(dkey), dict):
+                c_obj.pop(dkey, None)
+        return c_obj
+
+    raw_cards = [c for c in (parsed.get("cards") or []) if isinstance(c, dict)]
     placed_ids = set()
     for c in raw_cards:
-        c_obj = dict(c)
+        c_obj = _sanitize_card_obj(dict(c))
         c_obj["kind"] = "info"
         c_obj.setdefault("accent", "#E5B869")
         # 为 icon_rows 挂载真实图标
@@ -807,6 +1562,8 @@ def generate_pack_from_today_topic(
                     placed_ids.add(str(hit.get("id") or hit.get("name")))
                 else:
                     tt_copy = dict(tt)
+                    tt_copy["stats"] = ningjing_studio._tt_stat_lines(tt_copy.get("stats"))
+                    tt_copy["use_lines"] = ningjing_studio._tt_stat_lines(tt_copy.get("use_lines"))
                     if not tt_copy.get("icon_uri"):
                         icon_q = " ".join(
                             str(x) for x in (
@@ -912,29 +1669,70 @@ def generate_pack_from_today_topic(
         else:
             raw_caption = raw_caption + "\n\n" + promo_block
 
+    _closing = list(parsed.get("closing_lines") or [
+        "先把现行版本的机制和门槛核清楚，进游戏少走弯路才是最实在的。",
+    ])
+    _has_prompt_q = any("互动提问" in str(x) or "评论区" in str(x) for x in _closing)
+    if (_is_a_tier or is_nga_hot) and not _has_prompt_q:
+        _closing.append(
+            "💬 互动提问：关于这次社区热议，你更站哪一边？欢迎评论区聊聊你的真实经历！"
+            if is_nga_hot
+            else "💬 互动提问：你在无限服里对这块怎么看？欢迎在评论区聊聊你的实操体验！"
+        )
+
+    author_note = _clean_author_note_text(parsed.get("author_note") or "") or _clean_author_note_text(author_kb["author_note_default"])
+    _var_seed = f"{slot_key}:{final_title}"
+    kw_reply_line = _pick_keyword_reply_line(author_kb["keyword_reply"], _var_seed) if promo_mode == "clean" else ""
+    _fn_kind = "nga_hot" if is_nga_hot else ("nga_qa" if is_nga_qa else "video")
+    _fallback_footnote = _pick_footnote_line(_fn_kind, _var_seed)
+    seo_keyword = str(parsed.get("seo_keyword") or seo_keyword_hint or "").strip()[:24]
+    seo_synonyms = [
+        str(x).strip()[:20] for x in (parsed.get("seo_synonyms") or []) if str(x).strip()
+    ][:4]
+    raw_seo_digest = str(parsed.get("seo_digest") or "").strip()
+    if not raw_seo_digest:
+        lead_clean = str(parsed.get("lead_text") or "").strip()
+        raw_seo_digest = f"{final_title}。{lead_clean}" if lead_clean else final_title
+    # 防范摘要中出现外链域名
+    raw_seo_digest = re.sub(r"https?://\S+", "", raw_seo_digest)
+    raw_seo_digest = raw_seo_digest.replace(web_dom, "").strip()
+    seo_digest = _smart_trim(raw_seo_digest, 115)
+
+    pinned_comment_text = (
+        f"习惯电脑双屏看 3D 全职业配装、高清大地图和 12.10 团本门任务打卡的兄弟，浏览器直接打开 {web_dom} 就行；"
+        f"手机端也可以在公众号菜单栏点「跑本无限助手」或后台回复【{author_kb['keyword_reply']}】直接用。"
+    )
+    wx_sources = (
+        list(gathered["sources_meta"]) + ["魔兽世界：无限 现行客户端实装数据核验"]
+        if promo_mode in ("clean", "native_mp")
+        else gathered["sources_meta"] + [
+            f"电脑端资料站：{web_dom}（大屏查表、3D配装预览、12.10团本筹备与门任务打卡）",
+            "微信小程序：跑本无限助手（手机随身查副本、配装、天赋模拟器与宏命令）",
+        ]
+    )
+
     spec = {
         "pack_id": pack_id,
         "theme": "frosted-daily",
         "title": final_title,
+        "seo_keyword": seo_keyword,
+        "seo_synonyms": seo_synonyms,
+        "seo_digest": seo_digest,
         "column_name": col_name,
         "date_str": date_mmdd,
+        "wechat_promo_mode": promo_mode,
         "source_label": " / ".join(gathered["sources_meta"][:2]),
         "hero_art_uri": ningjing_studio._file_uri(hero_art_path),
         "emblem_uri": ningjing_studio._file_uri(emblem_path),
         "lead_text": parsed.get("lead_text") or "",
         "cards": cards,
         "prose_sections": sections,
-        "closing_lines": (parsed.get("closing_lines") or [
-            "核心看点先理清，",
-            "版本细节核到位，",
-            "省心跑本少踩坑，",
-            "下期内容我们接着聊。",
-        ]) + (["💬 互动提问：12 月 10 日首批团本开荒，你准备拿哪个职业首发？欢迎评论区聊聊！"] if _is_a_tier else []),
-        "footnote": parsed.get("footnote") or "注：本文整理自公开视频与社区分享，具体机制与数值请以游戏内实装与官方公告为准。",
-        "sources": gathered["sources_meta"] + [
-            f"电脑端资料站：{web_dom}（大屏查表、3D配装预览、12.10团本筹备与门任务打卡）",
-            "微信小程序：跑本无限助手（手机随身查副本、配装、天赋模拟器与宏命令）",
-        ],
+        "author_note": author_note,
+        "keyword_reply_line": kw_reply_line,
+        "pinned_comment_text": pinned_comment_text,
+        "closing_lines": _closing,
+        "footnote": parsed.get("footnote") or _fallback_footnote,
+        "sources": wx_sources,
         "caption_text": raw_caption,
         "talent_builds": talent_builds,
     }
@@ -945,6 +1743,15 @@ def generate_pack_from_today_topic(
         "slot_key": slot_key,
         "summary_id": summary_id,
         "video_ids": [v["id"] for v in gathered["videos"]],
+        "source_kind": "nga_qa" if is_nga_qa else ("nga_hot" if is_nga_hot else (source_kind or "video")),
+        "nga_tids": [th.get("tid") for th in (nga_threads or []) if isinstance(th, dict) and th.get("tid")],
+        "structure_id": "qa" if is_nga_qa else structure["id"],
+        "kb_ids": [e.get("id") for e in author_kb["entries"] if e.get("id")],
+        "seo_keyword": seo_keyword,
+        "wechat_promo_mode": promo_mode,
+        "wechat_layout_style": manifest.get("wechat_layout_style") or "rich_cards",
+        "wechat_embedded_cards": len(manifest.get("wechat_embedded_cards") or []),
+        "quality_audit": quality_audit,
         "created_date": full_date,
     }
     (out_root / pack_id / "manifest.json").write_text(

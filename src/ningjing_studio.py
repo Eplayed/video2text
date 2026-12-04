@@ -113,6 +113,28 @@ def _wow_quality_color(quality: Any) -> str:
     return "#FFFFFF"
 
 
+def _tt_stat_lines(value: Any) -> List[str]:
+    """把装备 stats/use_lines 归一化为行列表，防止字符串被逐字符遍历成竖排单字。
+
+    模型偶尔把 stats 输出成单个字符串（如 "70护甲、+13耐力"）：
+    - 字符串：先按换行拆；若只有一行，再按顿号/分号拆成多条属性；
+    - 列表：元素仅按换行拆，保持原有行结构。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = re.split(r"[\n\r]+", value)
+        if len(parts) == 1:
+            parts = re.split(r"[、；;]+", parts[0])
+    elif isinstance(value, (list, tuple)):
+        parts = []
+        for v in value:
+            parts.extend(re.split(r"[\n\r]+", str(v or "")))
+    else:
+        parts = [str(value)]
+    return [p.strip() for p in parts if p and p.strip()]
+
+
 def _render_wechat_inline_tooltip(it: Dict[str, Any]) -> str:
     """渲染 100% 兼容微信公众号富文本编辑器的游戏内物品属性框（无 flex/grid）。"""
     qc = _esc(it.get("quality_color") or _wow_quality_color(it.get("quality")))
@@ -147,14 +169,14 @@ def _render_wechat_inline_tooltip(it: Dict[str, Any]) -> str:
             f'font-size: 13px; color: rgb(226, 222, 214); margin: 0 0 6px; line-height: 1.5;">'
             f'{_esc(" · ".join(str(t) for t in tags))}</p>'
         )
-    for st in it.get("stats") or []:
+    for st in _tt_stat_lines(it.get("stats")):
         if str(st).strip():
             lines.append(
                 f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
                 f'font-size: 14px; color: rgb(245, 245, 245); margin: 0 0 4px; line-height: 1.5;">'
                 f'{_esc(st)}</p>'
             )
-    for ul in it.get("use_lines") or []:
+    for ul in _tt_stat_lines(it.get("use_lines")):
         if str(ul).strip():
             lines.append(
                 f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
@@ -237,6 +259,54 @@ def render_talent_panels_section_html(
     return "".join(blocks)
 
 
+def _render_wechat_text_summary_block(
+    card: Dict[str, Any],
+    *,
+    qual_color: str = "rgb(167, 128, 58)",
+    num_color: str = "rgb(192, 97, 43)",
+    h_color: str = "rgb(46, 31, 61)",
+) -> str:
+    """清爽少图模式下，把未嵌图卡的结构化要点转成原生轻量文字摘要块（零 table / 零 svg / 零大黑底）。"""
+    if not isinstance(card, dict):
+        return ""
+    lines: List[str] = []
+    for k in (card.get("kpis") or [])[:3]:
+        if isinstance(k, dict) and k.get("val"):
+            lines.append(f"• {_esc(k.get('label') or '要点')}：<strong style=\"color:{num_color};\">{_esc(k.get('val'))}</strong>")
+    for b in (card.get("compare_boxes") or [])[:2]:
+        if isinstance(b, dict) and (b.get("label") or b.get("text")):
+            lines.append(f"• <strong style=\"color:{h_color};\">{_esc(b.get('label') or '对比')}</strong>：{_esc(b.get('text') or '')}")
+    for r in (card.get("pill_rows") or [])[:4]:
+        if isinstance(r, dict) and r.get("title"):
+            tag = f"[{_esc(r['tag'])}] " if r.get("tag") else ""
+            sub = f" — {_esc(r['sub'])}" if r.get("sub") else ""
+            lines.append(f"• <strong style=\"color:{qual_color};\">{tag}</strong>{_esc(r['title'])}{sub}")
+    for r in (card.get("icon_rows") or [])[:4]:
+        if isinstance(r, dict) and r.get("title"):
+            desc = f"：{_esc(r['desc'])}" if r.get("desc") else ""
+            lines.append(f"• <strong style=\"color:{h_color};\">{_esc(r['title'])}</strong>{desc}")
+    for q in (card.get("q_rows") or [])[:3]:
+        if isinstance(q, dict) and q.get("title"):
+            desc = f"：{_esc(q['desc'])}" if q.get("desc") else ""
+            lines.append(f"• <strong style=\"color:{h_color};\">{_esc(q['title'])}</strong>{desc}")
+    q_obj = card.get("quote")
+    if isinstance(q_obj, dict) and q_obj.get("text"):
+        note = f"（{_esc(q_obj['note'])}）" if q_obj.get("note") else ""
+        lines.append(f"要点小结：{_esc(q_obj['text'])}{note}")
+    if not lines:
+        return ""
+    p_html = "".join(
+        f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+        f'font-size: 14.5px; line-height: 1.8; color: rgb(62, 56, 48); margin: 0 0 6px;">{ln}</p>'
+        for ln in lines[:5]
+    )
+    return (
+        f'<section style="margin: 14px 0 24px; padding: 13px 16px; '
+        f'background-color: rgb(249, 247, 242); border-radius: 6px; '
+        f'border: 1px solid rgb(235, 229, 216);">{p_html}</section>'
+    )
+
+
 def compile_wechat_article_html(
     *,
     title: str,
@@ -253,8 +323,29 @@ def compile_wechat_article_html(
     theme_palette: Optional[Dict[str, str]] = None,
     talent_builds: Optional[List[Dict[str, Any]]] = None,
     web_promo_banner_rel: str = "",
+    wechat_promo_mode: str = "",
+    wechat_layout_style: str = "rich_cards",
+    author_note: str = "",
+    keyword_reply_line: str = "",
+    pinned_comment_text: str = "",
+    seo_keyword: str = "",
+    seo_digest: str = "",
 ) -> str:
     """生成可直接粘贴进微信公众号后台的内联 HTML（带本地浏览器一键复制悬浮栏）。"""
+    import hashlib as _hashlib
+
+    promo_mode = _resolve_wechat_promo_mode(wechat_promo_mode)
+    is_clean_wx = promo_mode in ("clean", "native_mp")
+    layout_style = "light_cards" if str(wechat_layout_style or "").strip() == "light_cards" else "rich_cards"
+    is_light_layout = (layout_style == "light_cards")
+    variant_seed = int(_hashlib.sha1(f"{title}:{date_str}".encode("utf-8")).hexdigest()[:8], 16)
+    heading_variant = variant_seed % 3 if is_clean_wx else 0
+
+    if is_clean_wx:
+        web_promo_banner_rel = ""
+        footer_banner_rel = ""
+        sources = _sanitize_wechat_sources(sources, _resolve_web_domain())
+        header_banner_rel = ""
     pal = theme_palette or {}
     h_color = pal.get("heading", "rgb(46, 31, 61)")       # #2E1F3D 深紫炭色
     qual_color = pal.get("qual", "rgb(167, 128, 58)")     # #A7803A 暗金（定性）
@@ -301,21 +392,40 @@ def compile_wechat_article_html(
             f'</section>'
         )
 
-    # 4. 各分节（小标题 + 44x3px 短横线 + 2~3 段短正文 + 1080px 去头尾内嵌图卡）
+    # 4. 各分节（3 种小标题样式轮换 + 扎实正文 + 按版式嵌入图卡或清爽文字摘要）
     web_promo_inserted = False
     for idx_sec, sec in enumerate(sections):
         sec_title = sec.get("title") or ""
         if sec_title:
             title_html = "<br/>".join(_esc(line) for line in sec_title.split("\n") if line.strip())
-            nodes.append(
-                f'<section style="margin: 36px 0 16px;">'
-                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
-                f'font-size: 21px; line-height: 1.45; letter-spacing: 0.5px; '
-                f'color: {h_color}; font-weight: 700; margin: 0;">{title_html}</p>'
-                f'<section style="width: 44px; height: 3px; background-color: {h_color}; '
-                f'margin-top: 10px;"></section>'
-                f'</section>'
-            )
+            if heading_variant == 1:
+                nodes.append(
+                    f'<section style="margin: 34px 0 16px; padding-left: 12px; border-left: 3.5px solid {qual_color};">'
+                    f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                    f'font-size: 20px; line-height: 1.45; letter-spacing: 0.4px; '
+                    f'color: {h_color}; font-weight: 700; margin: 0;">{title_html}</p>'
+                    f'</section>'
+                )
+            elif heading_variant == 2:
+                num_tag = f"{idx_sec + 1:02d}"
+                nodes.append(
+                    f'<section style="margin: 34px 0 16px;">'
+                    f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                    f'font-size: 20px; line-height: 1.45; letter-spacing: 0.4px; '
+                    f'color: {h_color}; font-weight: 700; margin: 0;">'
+                    f'<span style="color: {qual_color}; margin-right: 8px;">{num_tag}</span>{title_html}</p>'
+                    f'</section>'
+                )
+            else:
+                nodes.append(
+                    f'<section style="margin: 36px 0 16px;">'
+                    f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                    f'font-size: 21px; line-height: 1.45; letter-spacing: 0.5px; '
+                    f'color: {h_color}; font-weight: 700; margin: 0;">{title_html}</p>'
+                    f'<section style="width: 44px; height: 3px; background-color: {h_color}; '
+                    f'margin-top: 10px;"></section>'
+                    f'</section>'
+                )
         for para in sec.get("paragraphs") or []:
             if not str(para).strip():
                 continue
@@ -324,8 +434,15 @@ def compile_wechat_article_html(
 
         card_rel = sec.get("card_img_rel") or ""
         if not card_rel:
-            for it in sec.get("item_tooltips") or []:
-                nodes.append(_render_wechat_inline_tooltip(it))
+            if sec.get("item_tooltips"):
+                for it in sec.get("item_tooltips") or []:
+                    nodes.append(_render_wechat_inline_tooltip(it))
+            elif sec.get("card_data"):
+                summary_box = _render_wechat_text_summary_block(
+                    sec["card_data"], qual_color=qual_color, num_color=num_color, h_color=h_color
+                )
+                if summary_box:
+                    nodes.append(summary_box)
         else:
             nodes.append(
                 f'<section style="margin: 20px 0 30px; text-align: center;">'
@@ -366,22 +483,96 @@ def compile_wechat_article_html(
     else:
         nodes.append('<!-- TALENT_PANELS_START --><!-- TALENT_PANELS_END -->')
 
-    # 5. 结尾居中金线四行总结
+    # 4c. 真人口吻实测补充（打散样式，3 种表现形式轮换，不再篇篇固定同框同标题）
+    if author_note:
+        note_html = _format_semantic_prose(author_note, qual_color, num_color, blue_color)
+        note_style_idx = (variant_seed // 3) % 3
+        note_labels = ("实操补一句", "顺手提醒", "我自己踩过的坑", "补充一点体会")
+        note_label = note_labels[variant_seed % len(note_labels)]
+        if note_style_idx == 0 and is_clean_wx:
+            nodes.append(
+                f'<p style="{body_p_style} margin-top: 24px;">'
+                f'<strong style="color: {h_color};">{_esc(note_label)}：</strong>{note_html}</p>'
+            )
+        elif note_style_idx == 1 and is_clean_wx:
+            nodes.append(
+                f'<section style="margin: 24px 0 20px; padding: 4px 0 4px 14px; '
+                f'border-left: 3px solid {qual_color};">'
+                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                f'font-size: 15px; line-height: 1.85; color: rgb(58, 52, 44); margin: 0;">{note_html}</p>'
+                f'</section>'
+            )
+        else:
+            nodes.append(
+                f'<section style="margin: 26px 0 22px; padding: 14px 16px; '
+                f'background-color: rgb(250, 246, 238); border-radius: 6px;">'
+                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                f'font-size: 14px; line-height: 1.6; color: {qual_color}; font-weight: 700; '
+                f'margin: 0 0 6px;">{_esc(note_label)}</p>'
+                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                f'font-size: 15px; line-height: 1.8; color: rgb(58, 52, 44); margin: 0;">{note_html}</p>'
+                f'</section>'
+            )
+
+    # 5. 结尾收束（clean/native_mp 去掉死板 emoji 标头，用自然口语收束）
     if closing_lines:
-        c_html = "<br/>".join(_esc(line) for line in closing_lines)
+        if is_clean_wx:
+            strip_q_prefix = bool((variant_seed // 5) % 2 == 1)
+            for cline in closing_lines:
+                ct = str(cline).strip()
+                if not ct:
+                    continue
+                if strip_q_prefix:
+                    ct = re.sub(r"^(?:💬\s*)?互动提问\s*[:：]\s*", "", ct).strip()
+                nodes.append(
+                    f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                    f'font-size: 15.5px; line-height: 1.85; color: rgb(48, 44, 40); '
+                    f'margin: 14px 0;">{_esc(ct)}</p>'
+                )
+        else:
+            c_html = "<br/>".join(_esc(line) for line in closing_lines)
+            nodes.append(
+                f'<section style="margin: 40px 0 28px; text-align: center;">'
+                f'<section style="width: 36px; height: 2px; background-color: {rule_color}; '
+                f'margin: 0 auto 18px;"></section>'
+                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                f'font-size: 16px; line-height: 2.0; letter-spacing: 0.8px; '
+                f'color: {h_color}; font-weight: 700; margin: 0;">{c_html}</p>'
+                f'<section style="width: 36px; height: 2px; background-color: {rule_color}; '
+                f'margin: 18px auto 0;"></section>'
+                f'</section>'
+            )
+
+    # 5a. 纯净/原生小程序模式下的克制文末引导（两种轻样式轮换，零外链、零太阳码）
+    if promo_mode == "clean" and keyword_reply_line:
+        if (variant_seed // 7) % 2 == 0:
+            nodes.append(
+                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                f'font-size: 14.5px; line-height: 1.8; color: rgb(88, 82, 74); '
+                f'margin: 22px 0 16px; padding-top: 14px; border-top: 1px dashed rgb(224, 218, 206);">'
+                f'{_esc(keyword_reply_line)}</p>'
+            )
+        else:
+            nodes.append(
+                f'<section style="margin: 22px 0 18px; padding: 12px 15px; '
+                f'background-color: rgb(246, 245, 240); border-radius: 6px;">'
+                f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+                f'font-size: 14.5px; line-height: 1.75; color: rgb(72, 66, 58); margin: 0;">'
+                f'{_esc(keyword_reply_line)}</p>'
+                f'</section>'
+            )
+    elif promo_mode == "native_mp":
+        mp_hint = keyword_reply_line or "【发布前可在此行替换为 1 条同主体「跑本无限助手」微信原生小程序文字链】"
         nodes.append(
-            f'<section style="margin: 40px 0 28px; text-align: center;">'
-            f'<section style="width: 36px; height: 2px; background-color: {rule_color}; '
-            f'margin: 0 auto 18px;"></section>'
+            f'<section style="margin: 22px 0 18px; padding: 12px 15px; '
+            f'background-color: rgb(246, 245, 240); border-radius: 6px;">'
             f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
-            f'font-size: 16px; line-height: 2.0; letter-spacing: 0.8px; '
-            f'color: {h_color}; font-weight: 700; margin: 0;">{c_html}</p>'
-            f'<section style="width: 36px; height: 2px; background-color: {rule_color}; '
-            f'margin: 18px auto 0;"></section>'
+            f'font-size: 14.5px; line-height: 1.75; color: rgb(72, 66, 58); margin: 0;">'
+            f'{_esc(mp_hint)}</p>'
             f'</section>'
         )
 
-    # 5b. 独立「微信小程序」太阳码大卡（紧接正文收束后，前置在灰色附注与资料来源之前，避免被读者划走忽略）
+    # 5b. 独立「微信小程序」太阳码大卡（仅 full 模式输出；clean/native_mp 已置空不渲染）
     if footer_banner_rel:
         nodes.append(
             f'<!-- MINI_PROMO_START -->'
@@ -393,15 +584,15 @@ def compile_wechat_article_html(
             f'<!-- MINI_PROMO_END -->'
         )
 
-    # 6. 附注与资料来源
+    # 6. 附注与资料来源（clean/native_mp 去掉刻板的「资料与数据核对参考」和机械栏目尾标，消除流水线指纹）
     if footnote:
         nodes.append(
             f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
-            f'font-size: 14px; line-height: 1.75; color: rgb(122, 116, 102); '
-            f'margin: 20px 0 16px;">{_esc(footnote)}</p>'
+            f'font-size: 13px; line-height: 1.7; color: rgb(142, 136, 124); '
+            f'margin: 18px 0 12px;">{_esc(footnote)}</p>'
         )
 
-    if sources:
+    if (not is_clean_wx) and sources:
         src_items = "".join(
             f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
             f'font-size: 12.5px; line-height: 1.75; color: rgb(138, 132, 120); '
@@ -418,15 +609,30 @@ def compile_wechat_article_html(
             f'</section>'
         )
 
-    # 7. 栏目签名收尾
-    nodes.append(
-        f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
-        f'font-size: 13px; line-height: 1.6; color: {qual_color}; font-weight: 700; '
-        f'text-align: center; letter-spacing: 1px; margin: 20px 0 12px;">'
-        f'跑本无限助手 · paoben.top ｜ {_esc(column_name)}</p>'
-    )
+    # 7. 栏目签名收尾（仅 full 兼容模式保留；clean/native_mp 彻底移除机械尾标）
+    if not is_clean_wx:
+        nodes.append(
+            f'<p style="font-family: \'PingFang SC\', \'Microsoft YaHei\', sans-serif; '
+            f'font-size: 13px; line-height: 1.6; color: {qual_color}; font-weight: 700; '
+            f'text-align: center; letter-spacing: 1px; margin: 20px 0 12px;">'
+            f'跑本无限助手 · paoben.top ｜ {_esc(column_name)}</p>'
+        )
 
     js_content_inner = "\n".join(nodes)
+    layout_badge = "清爽少图版" if is_light_layout else "完整图卡版"
+    mode_badge = {"clean": f"纯净破冰·{layout_badge}", "native_mp": f"原生小程序·{layout_badge}", "full": "全导流兼容档"}.get(promo_mode, promo_mode)
+    seo_hit_15 = bool(seo_keyword and (seo_keyword in title[:18] or any(k in title[:15] for k in ("魔兽无限", "魔兽世界无限"))))
+    seo_badge = (
+        f" ｜ 🔍 主词：{_esc(seo_keyword)}（{'前15字命中' if seo_hit_15 else '建议前置'}）"
+        if seo_keyword
+        else ""
+    )
+    pinned_comment_js = json.dumps(pinned_comment_text or "", ensure_ascii=False)
+    pinned_btn_html = (
+        '<button onclick="copyPinnedComment()" id="copyCommentBtn" style="background:linear-gradient(180deg,#4A6FA5,#2F4F7F);color:#FFFFFF;">💬 复制评论区置顶话术</button>'
+        if pinned_comment_text
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -515,9 +721,10 @@ def compile_wechat_article_html(
 <body>
   <div class="toolbar">
     <div class="meta">
-      <strong>跑本无限助手 · 公众号内联排版预览</strong> ｜ 栏目：{_esc(column_name)}（{_esc(date_str)}）
+      <strong>公众号内联排版预览</strong> ｜ 栏目：{_esc(column_name)}（{_esc(date_str)}）｜ 模式：{_esc(mode_badge)}{seo_badge}
     </div>
     <div class="btns">
+      {pinned_btn_html}
       <button onclick="pushWechatDraft()" id="pushDraftBtn" style="background:linear-gradient(180deg,#2EA043,#1E7E34);color:#FFFFFF;">🚀 推送到公众号草稿箱</button>
       <button onclick="copyWechatRichText()" id="copyBtn">📋 复制正文排版</button>
     </div>
@@ -544,7 +751,7 @@ async function pushWechatDraft() {{
     return;
   }}
   btn.disabled = true;
-  btn.textContent = '⏳ 正在上传8张图片并推送草稿箱...';
+  btn.textContent = '⏳ 正在上传配图并推送草稿箱...';
   try {{
     const mNing = location.pathname.match(/\\/media\\/ningjing\\/([^/]+)\\//);
     const mPost = location.pathname.match(/\\/media\\/poster\\/([^/]+)\\//);
@@ -567,6 +774,29 @@ async function pushWechatDraft() {{
     btn.textContent = '❌ 推送失败（点击重试）';
   }} finally {{
     btn.disabled = false;
+  }}
+}}
+const PINNED_COMMENT_TEXT = {pinned_comment_js};
+async function copyPinnedComment() {{
+  if (!PINNED_COMMENT_TEXT) return;
+  const btn = document.getElementById('copyCommentBtn');
+  try {{
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      await navigator.clipboard.writeText(PINNED_COMMENT_TEXT);
+    }} else {{
+      const ta = document.createElement('textarea');
+      ta.value = PINNED_COMMENT_TEXT;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }}
+    if (btn) {{
+      btn.textContent = '✅ 已复制！发文后粘到留言区置顶';
+      setTimeout(() => {{ btn.textContent = '💬 复制评论区置顶话术'; }}, 3000);
+    }}
+  }} catch (e) {{
+    alert('复制失败：' + e + '\\n\\n' + PINNED_COMMENT_TEXT);
   }}
 }}
 function copyWechatRichText() {{
@@ -979,6 +1209,105 @@ def _resolve_web_domain() -> str:
     return "paoben.top"
 
 
+def _resolve_wechat_promo_mode(override: str = "") -> str:
+    """读取公众号正文营销档位：
+    - 'clean'（默认 · 纯净破冰档）：正文与微信内嵌图 0 外链、0 太阳码、0 中段横幅，仅保留 1 句后台关键词回复引导 + 预览栏复制评论区置顶话术；
+    - 'native_mp'（原生小程序轻挂档）：正文同样 0 外链、0 太阳码、0 中段横幅，文末留 1 行微信原生同主体小程序文字链插入位；
+    - 'full'（旧版全导流档）：保留原中段横幅、卡片水印与文末太阳码大卡。
+    """
+    valid = ("clean", "native_mp", "full")
+    ov = str(override or os.environ.get("WECHAT_PROMO_MODE") or "").strip().lower()
+    if ov in valid:
+        return ov
+    for cfg in (
+        pathlib.Path.home() / "Documents/project/video2text/config/marketing_hooks.json",
+        pathlib.Path(__file__).resolve().parents[1] / "config/marketing_hooks.json",
+    ):
+        if cfg.is_file():
+            try:
+                doc = json.loads(cfg.read_text(encoding="utf-8"))
+                m = str(doc.get("wechat_promo_mode") or "").strip().lower()
+                if m in valid:
+                    return m
+            except Exception:
+                pass
+    return "clean"
+
+
+def _resolve_wechat_layout_style(
+    override: str = "",
+    *,
+    out_root: Optional[pathlib.Path] = None,
+    has_rich_items: bool = False,
+    current_pack_id: str = "",
+) -> str:
+    """决定公众号正文图卡密度（小绿书/微头条 3:4 轮播图包不受影响）：
+    - 'light_cards'（清爽少图版）：省去顶部栏目横幅，正文仅嵌 1-2 张核心信息卡，其余章节改用原生轻量文字摘要块；
+    - 'rich_cards'（完整图卡版）：正文最多嵌 3 张内嵌信息卡（适合多件装备属性展示）；
+    - 'auto'（默认）：自动与最近一篇已生成图包的版式交替翻转；不再因含 >=2 件装备属性强制 rich_cards，
+      单篇嵌图数量由渲染侧统一上限兜底（清爽档 2 张 / 完整档 3 张）。
+    """
+    valid_styles = ("light_cards", "rich_cards")
+    ov = str(override or os.environ.get("WECHAT_LAYOUT_MODE") or "").strip().lower()
+    if ov in valid_styles:
+        return ov
+
+    cfg_mode = "auto"
+    if ov == "auto":
+        cfg_mode = "auto"
+    else:
+        for cfg in (
+            pathlib.Path.home() / "Documents/project/video2text/config/marketing_hooks.json",
+            pathlib.Path(__file__).resolve().parents[1] / "config/marketing_hooks.json",
+        ):
+            if cfg.is_file():
+                try:
+                    doc = json.loads(cfg.read_text(encoding="utf-8"))
+                    m = str(doc.get("wechat_layout_mode") or "").strip().lower()
+                    if m in valid_styles:
+                        return m
+                    if m == "auto":
+                        cfg_mode = "auto"
+                        break
+                except Exception:
+                    pass
+
+    if cfg_mode == "auto":
+        if out_root and pathlib.Path(out_root).is_dir():
+            latest_ts = ""
+            latest_style = ""
+            for mf in pathlib.Path(out_root).glob("*/manifest.json"):
+                if current_pack_id and mf.parent.name == current_pack_id:
+                    continue
+                try:
+                    doc = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                ts = str(doc.get("generated_at") or "") or str(int(mf.stat().st_mtime))
+                if ts >= latest_ts:
+                    latest_ts = ts
+                    latest_style = str(doc.get("wechat_layout_style") or "rich_cards").strip().lower()
+            if latest_style == "light_cards":
+                return "rich_cards"
+            return "light_cards"
+    return "light_cards"
+
+
+def _sanitize_wechat_sources(sources: List[str], web_domain: str = "paoben.top") -> List[str]:
+    """纯净/原生小程序模式下过滤掉含站外域名或导流话术的来源行，避免正文泄漏外链。"""
+    cleaned: List[str] = []
+    dom = (web_domain or "paoben.top").lower()
+    for s in sources or []:
+        txt = str(s or "").strip()
+        low = txt.lower()
+        if not txt:
+            continue
+        if dom in low or "http://" in low or "https://" in low or "电脑端资料站" in txt or "微信小程序：跑本无限助手" in txt:
+            continue
+        cleaned.append(txt)
+    return cleaned
+
+
 def build_web_promo_banner_html(web_domain: str = "") -> str:
     """独立「电脑网页端资料站」醒目推广横幅卡（1080×300，高对比黑金浏览器风，插在文章中段黄金阅读区）。"""
     web_dom = (web_domain or _resolve_web_domain()).strip()
@@ -1233,8 +1562,10 @@ def build_wechat_hero_cover_html(
     cover_icons: Optional[List[Dict[str, Any]]] = None,
     stat_badge: str = "",
     brand_name: str = "跑本无限助手",
+    show_watermark: bool = False,
 ) -> str:
-    """渲染 1080×720 公众号主题封面图（视觉核心落在居中 2.35:1 安全带内，公众号信息流与文首双适配）。"""
+    """渲染 1080×720 公众号主题封面图：文字水平居中，视觉核心同时落在居中 2.35:1 信息流安全带
+    与 1:1 正方形缩略图裁切带（中央 720×720）内，两种裁切都不会截掉标题。"""
     icons_html = _render_cover_icons_strip(cover_icons or [], size=64)
     badge_html = f'<span class="stat-pill">{_esc(stat_badge)}</span>' if stat_badge else ""
     h2_html = f'<div class="hero-h2">{_esc(title_line2)}</div>' if title_line2 else ""
@@ -1247,7 +1578,7 @@ body {{
 }}
 .wrap {{
   width:1080px; height:720px; position:relative; overflow:hidden;
-  display:flex; align-items:center; padding:88px 68px;
+  display:flex; align-items:center; justify-content:center; padding:56px 180px;
 }}
 .bg {{
   position:absolute; inset:0;
@@ -1259,14 +1590,14 @@ body {{
 .veil {{
   position:absolute; inset:0; z-index:1;
   background:
-    linear-gradient(90deg, rgba(12,9,17,0.92) 0%, rgba(12,9,17,0.78) 54%, rgba(12,9,17,0.34) 100%),
+    radial-gradient(ellipse 64% 60% at 50% 50%, rgba(12,9,17,0.74) 0%, rgba(12,9,17,0.44) 55%, rgba(12,9,17,0.20) 100%),
     linear-gradient(180deg, rgba(12,9,17,0.52) 0%, rgba(12,9,17,0.10) 45%, rgba(12,9,17,0.76) 100%);
 }}
 .content {{
   position:relative; z-index:2; width:100%;
-  display:flex; flex-direction:column; gap:18px;
+  display:flex; flex-direction:column; align-items:center; text-align:center; gap:14px;
 }}
-.pills {{ display:flex; align-items:center; gap:12px; flex-wrap:wrap; }}
+.pills {{ display:flex; align-items:center; justify-content:center; gap:12px; flex-wrap:wrap; }}
 .kicker {{
   display:inline-block; padding:7px 18px; border-radius:8px;
   background:linear-gradient(180deg,#EED089,#C99A3B); color:#1A1308;
@@ -1281,23 +1612,23 @@ body {{
 }}
 .title-box {{ margin-top:2px; }}
 .hero-h1 {{
-  font-size:66px; line-height:1.18; font-weight:900; color:#FFFFFF;
+  font-size:58px; line-height:1.18; font-weight:900; color:#FFFFFF;
   letter-spacing:1.5px; text-shadow:0 4px 20px rgba(0,0,0,0.88);
 }}
 .hero-h2 {{
-  font-size:66px; line-height:1.18; font-weight:900; color:#F2C86B;
+  font-size:58px; line-height:1.18; font-weight:900; color:#F2C86B;
   letter-spacing:1.5px; margin-top:4px;
   text-shadow:0 4px 20px rgba(0,0,0,0.88);
 }}
 .hero-sub {{
-  font-size:27px; color:#DED7C9; font-weight:600; letter-spacing:0.6px;
+  font-size:24px; color:#DED7C9; font-weight:600; letter-spacing:0.6px;
   text-shadow:0 2px 10px rgba(0,0,0,0.85);
 }}
 .cov-ic-strip {{
-  display:flex; align-items:flex-start; gap:16px; margin-top:8px;
+  display:flex; align-items:flex-start; justify-content:center; gap:16px; margin-top:8px;
 }}
 .cov-ic-item {{
-  display:flex; flex-direction:column; align-items:center; gap:6px; width:82px;
+  display:flex; flex-direction:column; align-items:center; gap:6px; width:96px;
 }}
 .cov-ic-box {{
   border-radius:12px; overflow:hidden; border:2.5px solid #D8B467;
@@ -1305,7 +1636,7 @@ body {{
 }}
 .cov-ic-lbl {{
   font-size:15px; font-weight:700; color:#EFE7D6; text-align:center;
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:82px;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:96px;
   text-shadow:0 2px 6px rgba(0,0,0,0.9);
 }}
 .top-brand {{
@@ -1333,7 +1664,7 @@ body {{
     {sub_html}
     {icons_html}
   </div>
-  <div class="wm">小程序：{_esc(brand_name)} · 网页：paoben.top</div>
+  {f'<div class="wm">小程序：{_esc(brand_name)} · 网页：paoben.top</div>' if show_watermark else ''}
 </div>
 </body></html>"""
 
@@ -1353,6 +1684,7 @@ def build_frosted_card_html(
     date_str: str = "11.19",
     source_label: str = "官方蓝帖与已核实测库",
     brand_name: str = "跑本无限助手",
+    show_inline_watermark: bool = False,
 ) -> str:
     """渲染一张「宁静之光 · 魔兽无限日报」同款暗调毛玻璃信息卡。
     - mode="carousel"：1080x1440，含顶部栏目条、双行大标题、毛玻璃信息盒、底部页码与来源；
@@ -1537,10 +1869,10 @@ def build_frosted_card_html(
             tags = [x for x in (it.get("bind"), it.get("unique"), it.get("slot_type"), it.get("req_level")) if x]
             meta_line = f'<div class="tt-meta">{_esc(" · ".join(str(t) for t in tags))}</div>' if tags else ""
             stats_html = "".join(
-                f'<div class="tt-stat">{_esc(s)}</div>' for s in (it.get("stats") or []) if str(s).strip()
+                f'<div class="tt-stat">{_esc(s)}</div>' for s in _tt_stat_lines(it.get("stats"))
             )
             uses_html = "".join(
-                f'<div class="tt-use">{_esc(u)}</div>' for u in (it.get("use_lines") or []) if str(u).strip()
+                f'<div class="tt-use">{_esc(u)}</div>' for u in _tt_stat_lines(it.get("use_lines"))
             )
             flavor_html = f'<div class="tt-flavor">{_esc(it["flavor"])}</div>' if it.get("flavor") else ""
             foot_l = f'<span>{_esc(it.get("source") or "")}</span>'
@@ -1742,9 +2074,11 @@ body {{ width:1080px; height:1440px; background:#0F0C14;
         </div>
         """
     else:
-        chrome_bottom = f"""
-        <div class="inline-wm">小程序：{_esc(brand_name)} · 网页：paoben.top</div>
-        """
+        chrome_bottom = (
+            f'<div class="inline-wm">小程序：{_esc(brand_name)} · 网页：paoben.top</div>'
+            if show_inline_watermark
+            else ""
+        )
 
     wrap_cls = "card-shell carousel-mode" if mode == "carousel" else "card-shell inline-mode"
 
@@ -2260,6 +2594,7 @@ def wrap_grimoire_page_html(
     faction_icon_uri: str = "",
     mode: str = "carousel",  # "carousel" (1080x1440) | "inline" (1080xauto)
     brand_name: str = "跑本无限助手",
+    show_inline_watermark: bool = False,
 ) -> str:
     """将羊皮纸手账内页包装为 3:4 完整手账页（carousel）或 1080x自适应内嵌卡（inline）。"""
     phases = ["总览", "出发前", "必刷掉落", "常见问题"]
@@ -2295,10 +2630,11 @@ def wrap_grimoire_page_html(
         </div>
         """
     else:
+        wm_span = f'<span>小程序：{_esc(brand_name)} · 网页：paoben.top</span>' if show_inline_watermark else ''
         footer_html = f"""
         <div class="p-inline-foot">
           <span>冒险笔记 · {_esc(dungeon_name)}</span>
-          <span>小程序：{_esc(brand_name)} · 网页：paoben.top</span>
+          {wm_span}
         </div>
         """
 
@@ -3089,7 +3425,13 @@ def build_dungeon_notebook_spec(app_root: pathlib.Path, dungeon_id: str) -> Dict
     return {
         "pack_id": f"grimoire-{dungeon_id}",
         "theme": "grimoire",
-        "title": f"无限冒险笔记｜{d_name}副本任务与专属掉落全指南",
+        "title": f"魔兽无限服{d_name}攻略：副本任务坐标与专属掉落全指南",
+        "seo_keyword": f"魔兽无限服{d_name}",
+        "seo_synonyms": [f"魔兽世界无限{d_name}", f"{d_name}任务坐标", f"{d_name}掉落"],
+        "seo_digest": (
+            f"魔兽无限服{d_name}（{lvl_range}级·{faction}）入口坐标在哪、任务怎么接、掉什么装备？"
+            f"整理{len(quests)}条顺路任务与{len(bosses)}位首领专属掉落清单。"
+        ),
         "column_name": "无限冒险笔记",
         "date_str": datetime.now().strftime("%Y-%m-%d"),
         "dungeon_name": d_name,
@@ -3461,6 +3803,8 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
     column_name = spec["column_name"]
     date_str = spec["date_str"]
     emblem_uri = spec.get("emblem_uri") or ""
+    promo_mode = _resolve_wechat_promo_mode(spec.get("wechat_promo_mode") or "")
+    is_full_promo = (promo_mode == "full")
 
     carousel_files: List[str] = []
     inline_files: List[str] = []
@@ -3469,36 +3813,37 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
         browser = _launch_browser(p)
         page = browser.new_page(viewport={"width": 1080, "height": 1440}, device_scale_factor=1)
 
-        # 1. 渲染公众号首尾栏目横幅 + 独立 Web 网页端中段推广横幅 + 独立小程序太阳码大卡
+        # 1. 渲染公众号首尾栏目横幅（仅 full 模式才渲染中段网页横幅与太阳码大卡；clean/native_mp 零外链零太阳码）
         header_png = wechat_dir / "header_banner.png"
         web_promo_png = wechat_dir / "promo_web.png"
         footer_png = wechat_dir / "footer_cta.png"
         _render_fixed_page(
             page,
-            build_header_banner_html(brand_name, column_name, emblem_uri),
+            build_header_banner_html(brand_name if is_full_promo else "老张码上记", column_name, emblem_uri),
             header_png,
             1080,
             120,
         )
-        _render_fixed_page(
-            page,
-            build_web_promo_banner_html(),
-            web_promo_png,
-            1080,
-            300,
-        )
-        _render_fixed_page(
-            page,
-            build_footer_cta_html(
-                brand_name,
-                column_name,
-                emblem_uri,
-                qrcode_uri=spec.get("qrcode_uri") or _find_mini_qrcode_uri(),
-            ),
-            footer_png,
-            1080,
-            440,
-        )
+        if is_full_promo:
+            _render_fixed_page(
+                page,
+                build_web_promo_banner_html(),
+                web_promo_png,
+                1080,
+                300,
+            )
+            _render_fixed_page(
+                page,
+                build_footer_cta_html(
+                    brand_name,
+                    column_name,
+                    emblem_uri,
+                    qrcode_uri=spec.get("qrcode_uri") or _find_mini_qrcode_uri(),
+                ),
+                footer_png,
+                1080,
+                440,
+            )
 
         if theme == "grimoire":
             pages_spec = spec["pages"]
@@ -3546,6 +3891,7 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
                     faction_icon_uri=spec["faction_icon_uri"],
                     mode="inline",
                     brand_name=brand_name,
+                    show_inline_watermark=is_full_promo,
                 )
                 _render_auto_height_card(page, c_html, c_png, 1080)
                 inline_files.append(f"card_{c_idx:02d}.png")
@@ -3603,6 +3949,7 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
                 cover_icons=cover_icons,
                 stat_badge=stat_badge,
                 brand_name=brand_name,
+                show_watermark=is_full_promo,
             )
             _render_fixed_page(page, hero_html, wechat_dir / "hero_cover.png", 1080, 720)
 
@@ -3636,6 +3983,7 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
                         date_str=date_str,
                         source_label=spec.get("source_label") or "官方蓝帖与本站实测库",
                         brand_name=brand_name,
+                        show_inline_watermark=is_full_promo,
                     )
                     _render_auto_height_card(page, c_html, c_png, 1080)
                     inline_files.append(f"card_{info_idx:02d}.png")
@@ -3660,19 +4008,50 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
 
     # 3. 编译公众号内联 HTML (article.html) 与 Markdown (article.md)
     info_cards_only = [c for c in (spec.get("cards") or []) if c.get("kind") != "cover"]
+    total_tooltips = sum(len(c.get("item_tooltips") or []) for c in info_cards_only if isinstance(c, dict))
+    layout_style = _resolve_wechat_layout_style(
+        spec.get("wechat_layout_style") or "",
+        out_root=out_root,
+        has_rich_items=(total_tooltips >= 2),
+        current_pack_id=str(spec.get("pack_id") or ""),
+    )
+    if promo_mode == "full" or theme == "grimoire":
+        layout_style = "rich_cards"
+
+    # 单篇嵌图统一上限：清爽档/非 full 推广最多 2 张，full 推广最多 3 张，
+    # 避免含多件装备时把 6+ 张大黑卡全塞进正文（超限章节自动改用原生文字摘要块）。
+    kept_card_indices: Optional[set] = None
+    max_embed_cards = 2 if (layout_style == "light_cards" or promo_mode != "full") else 3
+    if len(inline_files) > max_embed_cards:
+        kept_card_indices = {1}
+        for idx_ic in range(2, len(info_cards_only) + 1):
+            if len(kept_card_indices) >= max_embed_cards:
+                break
+            ic = info_cards_only[idx_ic - 1]
+            if isinstance(ic, dict) and (ic.get("item_tooltips") or ic.get("compare_boxes")):
+                kept_card_indices.add(idx_ic)
+        for idx_ic in range(2, len(inline_files) + 1):
+            if len(kept_card_indices) >= max_embed_cards:
+                break
+            kept_card_indices.add(idx_ic)
+
     wx_sections = []
     md_lines = [f"# {spec['title']}", "", f"> {spec.get('lead_text') or ''}", ""]
     for idx_md, sec in enumerate(spec.get("prose_sections") or []):
         c_idx = int(sec.get("card_index") or 1)
-        card_rel = f"card_{c_idx:02d}.png" if c_idx <= len(inline_files) else ""
+        raw_card_rel = f"card_{c_idx:02d}.png" if c_idx <= len(inline_files) else ""
+        embed_card = (kept_card_indices is None) or (c_idx in kept_card_indices)
+        card_rel = raw_card_rel if embed_card else ""
+        card_data = info_cards_only[c_idx - 1] if (1 <= c_idx <= len(info_cards_only)) else None
         sec_tooltips = sec.get("item_tooltips")
-        if not sec_tooltips and 1 <= c_idx <= len(info_cards_only):
-            sec_tooltips = info_cards_only[c_idx - 1].get("item_tooltips")
+        if not sec_tooltips and isinstance(card_data, dict):
+            sec_tooltips = card_data.get("item_tooltips")
         wx_sections.append({
             "title": sec.get("title") or "",
             "paragraphs": sec.get("paragraphs") or [],
             "item_tooltips": sec_tooltips or [],
             "card_img_rel": card_rel,
+            "card_data": card_data if not card_rel else None,
         })
         if sec.get("title"):
             md_lines.extend([f"## {sec['title']}", ""])
@@ -3689,14 +4068,14 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
                 it.get("meta_right"),
             ) if x)
             md_lines.append(f"- **{it.get('name')}**（{meta_txt}）")
-            for u in it.get("use_lines") or []:
+            for u in _tt_stat_lines(it.get("use_lines")):
                 md_lines.append(f"  - `{u}`")
             if it.get("flavor"):
                 md_lines.append(f"  - *{it['flavor']}*")
             md_lines.append("")
         if card_rel:
             md_lines.extend([f"![{_esc(sec.get('title') or '信息图卡')}]({card_rel})", ""])
-        if idx_md == 0:
+        if idx_md == 0 and is_full_promo:
             md_lines.extend(["![电脑网页端资料站 paoben.top](promo_web.png)", ""])
 
     talent_builds = list(spec.get("talent_builds") or [])
@@ -3713,7 +4092,26 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
                 "",
             ])
 
-    md_lines.extend(["![微信小程序 跑本无限助手](footer_cta.png)", ""])
+    if is_full_promo:
+        md_lines.extend(["![微信小程序 跑本无限助手](footer_cta.png)", ""])
+
+    web_dom = _resolve_web_domain()
+    kw_reply = str(spec.get("keyword_reply_line") or "").strip()
+    if not kw_reply and promo_mode == "clean":
+        if theme == "grimoire":
+            kw_reply = "需要 38 座副本顺路任务坐标与掉落清单的兄弟，在公众号后台回复【副本】即可直接获取对照工具。"
+        else:
+            kw_reply = "需要无限服副本坐标、配装清单或天赋对照工具的兄弟，在公众号后台回复【无限】即可直接获取。"
+    pinned_comment = str(spec.get("pinned_comment_text") or "").strip()
+    if not pinned_comment:
+        pinned_comment = (
+            f"习惯电脑双屏查 3D 配装、高清大地图和 12.10 团本门任务打卡的兄弟，浏览器直接打开 {web_dom} 就行；"
+            f"手机端也可以在公众号菜单栏直接进「{brand_name}」随身查。"
+        )
+
+    seo_kw = str(spec.get("seo_keyword") or "").strip()
+    seo_syns = [str(x).strip() for x in (spec.get("seo_synonyms") or []) if str(x).strip()]
+    seo_dig = str(spec.get("seo_digest") or "").strip()
 
     article_html = compile_wechat_article_html(
         title=spec["title"],
@@ -3721,14 +4119,21 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
         date_str=date_str,
         lead_text=spec.get("lead_text") or "",
         hero_img_rel="hero_cover.png",
-        header_banner_rel="header_banner.png",
-        footer_banner_rel="footer_cta.png",
-        web_promo_banner_rel="promo_web.png",
+        header_banner_rel="" if layout_style == "light_cards" else "header_banner.png",
+        footer_banner_rel="footer_cta.png" if is_full_promo else "",
+        web_promo_banner_rel="promo_web.png" if is_full_promo else "",
         sections=wx_sections,
         closing_lines=spec.get("closing_lines") or [],
         footnote=spec.get("footnote") or "",
         sources=spec.get("sources") or [],
         talent_builds=talent_builds,
+        wechat_promo_mode=promo_mode,
+        wechat_layout_style=layout_style,
+        author_note=str(spec.get("author_note") or "").strip(),
+        keyword_reply_line=kw_reply,
+        pinned_comment_text=pinned_comment,
+        seo_keyword=seo_kw,
+        seo_digest=seo_dig,
     )
     (wechat_dir / "article.html").write_text(article_html, encoding="utf-8")
     (wechat_dir / "article.md").write_text("\n".join(md_lines), encoding="utf-8")
@@ -3742,12 +4147,20 @@ def render_pack(spec: Dict[str, Any], out_root: pathlib.Path, brand_name: str = 
         pg.screenshot(path=str(wechat_dir / "article_preview.png"), full_page=True)
         browser.close()
 
+    embedded_cards = [f"wechat/{s['card_img_rel']}" for s in wx_sections if s.get("card_img_rel")]
     manifest = {
         "pack_id": spec["pack_id"],
         "theme": theme,
         "title": spec["title"],
         "column_name": column_name,
         "date_str": date_str,
+        "wechat_promo_mode": promo_mode,
+        "wechat_layout_style": layout_style,
+        "wechat_embedded_cards": embedded_cards,
+        "seo_keyword": seo_kw,
+        "seo_synonyms": seo_syns,
+        "seo_digest": seo_dig,
+        "pinned_comment_text": pinned_comment,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "carousel_slides": carousel_files,
         "carousel_caption": "carousel/caption.txt",
